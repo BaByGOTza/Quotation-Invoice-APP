@@ -1,0 +1,7 @@
+{
+  "name": "quotation-invoice-drive",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}

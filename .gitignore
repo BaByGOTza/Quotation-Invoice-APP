@@ -1,0 +1,15 @@
+node_modules/
+desktop-app/node_modules/
+desktop-app/dist/
+desktop-app/release/
+desktop-app/out/
+desktop-app/*.db
+desktop-app/*.db-shm
+desktop-app/*.db-wal
+desktop-app/PDFs/
+desktop-app/Backups/
+desktop-app/Logos/
+.DS_Store
+Thumbs.db
+npm-debug.log*
+*.log

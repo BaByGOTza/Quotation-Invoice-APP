@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="th">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Quotation & Invoice</title><link rel="stylesheet" href="styles.css"></head>
+<body>
+  <main class="shell">
+    <header class="topbar"><div><h1>Quotation & Invoice</h1><p>Offline desktop edition</p></div><span class="status" id="backupStatus">Local mode</span></header>
+    <nav class="tabs"><button data-view="dashboard" class="active">ภาพรวม</button><button data-view="company">บริษัท</button><button data-view="document">สร้างเอกสาร</button></nav>
+    <section id="dashboardView" class="view"><h2>ภาพรวม</h2><p>เริ่มต้นด้วยการเพิ่มบริษัทและสร้างเอกสารใบแรก</p></section>
+    <section id="companyView" class="view" hidden><h2>บริษัท</h2><div class="grid"><label>ชื่อบริษัท<input id="companyName"></label><label>ชื่อผู้ขาย<input id="sellerName"></label><label>เลขผู้เสียภาษี<input id="taxId"></label><label>โทรศัพท์<input id="phone"></label><label>อีเมล<input id="email"></label><label>ที่อยู่<textarea id="address"></textarea></label></div><button id="saveCompany">บันทึกบริษัท</button><p id="companyStatus" class="status"></p></section>
+    <section id="documentView" class="view" hidden><h2>สร้างเอกสาร</h2><label>บริษัท<select id="companyPicker"></select></label><label>ลูกค้า<input id="customerName"></label><div id="lineEditor"></div><button id="addLine">เพิ่มรายการ</button><button id="saveDocument">บันทึกเอกสาร</button><p id="documentStatus" class="status"></p></section>
+  </main><script src="app.js"></script>
+</body></html>
