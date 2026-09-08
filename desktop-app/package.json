@@ -4,7 +4,8 @@
   "description": "Offline quotation, invoice, and receipt desktop application",
   "main": "src/main.js",
   "scripts": {
-    "start": "electron .",
+    "start": "node scripts/run-electron.js",
+    "dev": "node scripts/run-electron.js",
     "test": "node --test",
     "dist": "electron-builder --win"
   },
@@ -20,10 +21,17 @@
     "productName": "Quotation & Invoice",
     "files": [
       "src/**/*",
+      "scripts/**/*",
+      "assets/**/*",
       "package.json"
     ],
     "win": {
       "target": "nsis"
+    },
+    "nsis": {
+      "shortcutName": "Quotation & Invoice",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
     }
   },
   "allowScripts": {
