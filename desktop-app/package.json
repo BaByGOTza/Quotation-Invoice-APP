@@ -29,6 +29,7 @@
       "target": "nsis"
     },
     "nsis": {
+      "include": "installer.nsh",
       "shortcutName": "Quotation & Invoice",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true

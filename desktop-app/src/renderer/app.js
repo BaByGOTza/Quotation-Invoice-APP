@@ -1,7 +1,84 @@
 const $ = id => document.getElementById(id);
-const state = { companies: [], customers: [], documents: [], editingId: '', editingCompanyId: '', editingCustomerId: '', selectedCustomerCompany: '', selectedDocumentCustomerCompany: '', customerModalMode: 'new', logoPath: '', lines: [{ category: 'goods', description: '', quantity: 1, unitPrice: 0 }] };
+const issueDate = $('issueDate');
+if (issueDate) issueDate.lang = 'en-GB';
+const datePickerStyle = document.createElement('style');
+datePickerStyle.textContent = 'body.dark-mode input[type="date"]::-webkit-calendar-picker-indicator{filter:invert(1)}body.dark-mode .totals{background:#18272e;color:#d8f2f5;border-color:#49636c}body.dark-mode .totals div{border-color:#3c555e}body.dark-mode .totals .grand-total{color:#fff;border-color:transparent}body.dark-mode .line-row output{background:#18272e;color:#d8f2f5;border-color:#49636c}body.dark-mode .line-header{color:#9ed0df}.line-row>div{display:grid;grid-template-columns:185px minmax(360px,1fr);gap:8px;min-width:0}.line-row>div select,.line-row>div input{width:100%;min-width:0}';
+document.head.appendChild(datePickerStyle);
+$('monitoringRows').addEventListener('click', async event => {
+  const createTrigger = event.target.closest('[data-monitoring-create-document]');
+  if (createTrigger) {
+    event.stopPropagation();
+    const source = await window.quotationApp.getDocument(createTrigger.dataset.monitoringCreateDocument);
+    if (source) await openNextDocument(source);
+    return;
+  }
+  const stage = event.target.closest('[data-monitoring-stage]');
+  if (!stage) return;
+  event.stopPropagation();
+  const documentRecord = await window.quotationApp.getDocument(stage.dataset.monitoringStage);
+  if (!documentRecord) return;
+  if (stage.dataset.monitoringCreate === 'true') {
+    await openNextDocument(documentRecord);
+    return;
+  }
+  if (documentRecord.pdf_path) {
+    await window.quotationApp.openPdf(documentRecord.pdf_path);
+  } else if (documentRecord.attachment_path) {
+    await window.quotationApp.openAttachment(documentRecord.attachment_path);
+  }
+});
+const state = { companies: [], customers: [], projects: [], documents: [], monitoring: [], editingId: '', editingCompanyId: '', editingCustomerId: '', sourceDocumentId: '', attachmentPath: '', attachmentName: '', selectedCustomerCompany: '', selectedDocumentCustomerCompany: '', customerModalMode: 'new', logoPath: '', logoDataUri: '', signaturePath: '', signatureDataUri: '', lines: [{ category: 'goods', description: '', quantity: 1, unitPrice: 0 }] };
+let isSavingDocument = false;
+let sourceSelectionPromise = Promise.resolve();
+let toastTimer;
+const themeStorageKey = 'quotation-invoice-theme';
 const escapeHtml = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const money = value => Number(value || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const documentTypeLabel = type => ({ quotation: 'Quotation', invoice: 'Invoice', receipt: 'Receipt', withholding_certificate: '50 ทวิ' }[type] || type);
+const documentNumberLabel = document => document.type === 'receipt' && !String(document.number || '').startsWith('RC-') ? `RC-${document.number}` : document.number;
+const sourceTypeFor = type => ({ invoice: 'quotation', receipt: 'invoice', withholding_certificate: 'receipt' }[type] || '');
+async function openNextDocument(source) {
+  const nextType = { quotation: 'invoice', invoice: 'receipt', receipt: 'withholding_certificate' }[source.type];
+  if (!nextType) return;
+  clearDocumentForm();
+  state.sourceDocumentId = source.id;
+  $('documentType').value = nextType;
+  $('companyPicker').value = source.company_id;
+  await loadCustomers(source.company_id);
+  ensureSourceField();
+  updateWithholdingFields();
+  await loadSourceDocuments();
+  await fillFromSource(source.id);
+  $('sourceDocumentPicker').value = source.id;
+  showView('document');
+  updateSourceLocks();
+  renderLines();
+}
+function ensureDocumentTypeOptions() { if (!$('documentType').querySelector('option[value="withholding_certificate"]')) $('documentType').insertAdjacentHTML('beforeend', '<option value="withholding_certificate">50 ทวิ</option>'); if (!$('historyTypePicker').querySelector('option[value="withholding_certificate"]')) $('historyTypePicker').insertAdjacentHTML('beforeend', '<option value="withholding_certificate">50 ทวิ</option>'); }
+function ensureSourceField() { if ($('sourceDocumentPicker')) return; $('documentType').closest('label').insertAdjacentHTML('afterend', '<label id="sourceDocumentField" hidden>เอกสารต้นทาง<select id="sourceDocumentPicker"><option value="">เลือกเอกสารต้นทาง</option></select></label>'); }
+function ensureWithholdingFields() { if ($('withholdingFields')) return; $('sourceDocumentField').insertAdjacentHTML('afterend', '<div id="withholdingFields" class="attachment-field" hidden><strong>เอกสาร 50 ทวิจากลูกค้า</strong><span id="attachmentName">ยังไม่ได้แนบไฟล์</span><button id="chooseAttachment" type="button">เลือกไฟล์ 50 ทวิ</button></div>'); }
+function ensurePaymentFields() { if ($('paymentFields')) return; $('sourceDocumentField').insertAdjacentHTML('afterend', '<div id="paymentFields" class="payment-fields" hidden><h3>ข้อมูลการรับเงิน</h3><div class="grid"><label>วันที่รับเงินจริง<input id="paymentDate" type="date"></label><label>วิธีรับเงิน<select id="paymentMethod"><option value="">เลือกวิธีรับเงิน</option><option value="cash">เงินสด</option><option value="transfer">โอนเงิน</option><option value="cheque">เช็ค</option></select></label><label>สถานะการชำระ<select id="paymentStatus"><option value="">เลือกสถานะ</option><option value="paid">ชำระครบ</option><option value="partial">ชำระบางส่วน</option><option value="unpaid">ยังไม่ชำระ</option></select></label><label>ยอดรับครั้งนี้<input id="paymentAmount" type="number" min="0" step="0.01"></label><label>เลขที่ Invoice<input id="invoiceReference" readonly></label><label>เลขที่เช็ค<input id="chequeNumber"></label><label>ธนาคารเช็ค<input id="chequeBank"></label><label>วันที่เช็ค<input id="chequeDate" type="date"></label></div></div>'); }
+function updateWithholdingFields() { ensureWithholdingFields(); $('withholdingFields').hidden = $('documentType').value !== 'withholding_certificate'; }
+function updatePaymentFields() { ensurePaymentFields(); const visible = $('documentType').value === 'receipt'; $('paymentFields').hidden = !visible; const chequeVisible = visible && $('paymentMethod').value === 'cheque'; ['chequeNumber', 'chequeBank', 'chequeDate'].forEach(id => { $(id).closest('label').hidden = !chequeVisible; }); if (!visible) return; const source = state.sourceDocumentId ? $('sourceDocumentPicker').selectedOptions[0]?.textContent || '' : ''; if (!$('invoiceReference').value && source) $('invoiceReference').value = source.split(' · ')[0]; }
+function updateSourceLocks() { const locked = Boolean(state.sourceDocumentId && sourceTypeFor($('documentType').value)); const selectIds = ['companyPicker', 'documentCustomerCompanyPicker', 'customerPicker', 'discountType']; const fieldIds = ['projectName', 'customerName', 'customerCompany', 'customerEmail', 'customerTaxId', 'customerAddress', 'discountValue']; selectIds.forEach(id => { if ($(id)) $(id).disabled = locked; }); fieldIds.forEach(id => { if ($(id)) $(id).readOnly = locked; }); }
+function ensureRelatedDocuments() { if ($('relatedDocuments')) return; $('documentStatus').insertAdjacentHTML('afterend', '<div id="relatedDocuments" class="related-documents" hidden></div>'); }
+function renderRelatedDocuments(documents = []) { ensureRelatedDocuments(); $('relatedDocuments').hidden = !documents.length; $('relatedDocuments').innerHTML = documents.length ? `<strong>เอกสารที่เกี่ยวข้อง</strong>${documents.map(document => `<button type="button" ${document.attachment_path ? `data-related-attachment="${escapeHtml(document.attachment_path)}"` : `data-related-pdf="${escapeHtml(document.pdf_path || '')}"`}>${escapeHtml(documentTypeLabel(document.type))} ${escapeHtml(document.number)}</button>`).join('')}` : ''; }
+async function loadRelatedDocuments(id) { if (!id) { renderRelatedDocuments(); return; } const document = await window.quotationApp.getDocument(id); renderRelatedDocuments(document?.linkedDocuments || []); }
+async function loadSourceDocuments() { const sourceType = sourceTypeFor($('documentType').value); const field = $('sourceDocumentField'); if (!sourceType) { field.hidden = true; state.sourceDocumentId = ''; return; } field.hidden = false; $('sourceDocumentPicker').required = true; let documents = await window.quotationApp.listDocuments({ companyId: $('companyPicker').value, type: sourceType }); if ($('documentType').value === 'invoice') { const linked = await Promise.all(documents.map(document => window.quotationApp.listLinkedDocuments(document.id, 'outgoing'))); documents = documents.filter((_document, index) => !linked[index].some(target => target.type === 'invoice')); } $('sourceDocumentPicker').innerHTML = '<option value="">เลือกเอกสารต้นทาง</option>' + documents.filter(document => Number(document.revision) === Math.max(...documents.filter(item => item.number === document.number).map(item => Number(item.revision)))).map(document => `<option value="${escapeHtml(document.id)}">${escapeHtml(document.number)} · ${escapeHtml(document.customer_name)}${document.project_name ? ` · ${escapeHtml(document.project_name)}` : ''}</option>`).join(''); $('sourceDocumentPicker').value = state.sourceDocumentId; }
+async function fillFromSource(id) { if (!id) return; const source = await window.quotationApp.getDocument(id); if (!source) return; state.sourceDocumentId = id; $('companyPicker').value = source.company_id; await loadCustomers(source.company_id); const customer = state.customers.find(item => item.name === source.customer_name && item.company === source.customer_company); if (customer) { state.selectedDocumentCustomerCompany = customer.company || ''; renderCustomers(); renderDocumentCustomerPicker(customer.id, false); $('customerPicker').value = customer.id; } $('projectName').value = source.project_name || ''; $('customerName').value = source.customer_name || ''; $('customerCompany').value = source.customer_company || ''; $('customerEmail').value = source.customer_email || ''; $('customerTaxId').value = source.customer_tax_id || ''; $('customerAddress').value = source.customer_address || ''; $('validityDate').value = source.validity_date || ''; $('issuedBy').value = source.issued_by || ''; $('discountType').value = source.discount_type || 'fixed'; $('discountValue').value = source.discount_value || 0; $('notes').value = source.notes || ''; state.lines = source.lines.map(line => ({ category: line.category, description: line.description, quantity: line.quantity, unitPrice: line.unit_price })); if ($('documentType').value === 'receipt') { $('invoiceReference').value = source.number || ''; $('paymentAmount').value = source.payable || 0; } updateProjectSuggestions(); renderLines(); updateSourceLocks(); updatePaymentFields(); }
+function ensureProjectField() { if (!$('projectName')) $('customerName').closest('label').insertAdjacentHTML('beforebegin', '<label>ชื่อ Project<input id="projectName" list="projectSuggestions" placeholder="พิมพ์หรือเลือก Project ที่ยังไม่จบ"><datalist id="projectSuggestions"></datalist></label>'); }
+function ensureBankFields() { if ($('bankName')) return; $('taxAddress').closest('.grid').insertAdjacentHTML('afterend', '<div class="bank-details"><h3>ข้อมูลรับโอนเงิน</h3><div class="grid"><label>ธนาคาร<input id="bankName" placeholder="ชื่อธนาคาร"></label><label>สาขา<input id="bankBranch" placeholder="สาขา"></label><label>ชื่อบัญชี<input id="bankAccountName" placeholder="ชื่อบัญชีรับเงิน"></label><label>เลขที่บัญชี<input id="bankAccountNumber" placeholder="เลขที่บัญชี"></label></div></div>'); }
+function ensureSignatureField() { if ($('signaturePreview')) return; $('logoPreview').closest('.company-logo-field').insertAdjacentHTML('afterend', '<div class="company-logo-field signature-field"><div class="logo-preview" id="signaturePreview">ไม่มีลายเซ็น</div><div><strong>ลายเซ็นผู้ขาย</strong><p>ลายเซ็นนี้จะแสดงอัตโนมัติในเอกสาร PDF</p><button id="chooseSignature" type="button">เลือกรูปลายเซ็น</button></div></div>'); }
+function showToast(message) { const toast = $('toast'); toast.textContent = message; toast.hidden = false; toast.classList.add('is-visible'); clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.classList.remove('is-visible'); setTimeout(() => { toast.hidden = true; }, 220); }, 2200); }
+function applyTheme(theme) { const darkMode = theme === 'dark'; document.body.classList.toggle('dark-mode', darkMode); const toggle = $('themeToggle'); const icon = $('themeIcon'); if (!toggle || !icon) return; icon.textContent = darkMode ? '☀' : '☾'; const label = darkMode ? 'เปลี่ยนเป็นโหมดสว่าง' : 'เปลี่ยนเป็นโหมดมืด'; toggle.setAttribute('aria-pressed', String(darkMode)); toggle.setAttribute('aria-label', label); toggle.title = label; }
+function toggleTheme() { const nextTheme = document.body.classList.contains('dark-mode') ? 'light' : 'dark'; localStorage.setItem(themeStorageKey, nextTheme); applyTheme(nextTheme); }
+function setLogoPreview(dataUri) { state.logoDataUri = dataUri || ''; const preview = $('logoPreview'); preview.textContent = dataUri ? 'บันทึกโลโก้แล้ว' : 'ไม่มีโลโก้'; preview.style.backgroundImage = dataUri ? `url("${dataUri}")` : 'none'; preview.classList.toggle('has-logo', Boolean(dataUri)); }
+function setSignaturePreview(dataUri) { state.signatureDataUri = dataUri || ''; const preview = $('signaturePreview'); preview.textContent = dataUri ? 'บันทึกลายเซ็นแล้ว' : 'ไม่มีลายเซ็น'; preview.style.backgroundImage = dataUri ? `url("${dataUri}")` : 'none'; preview.classList.toggle('has-logo', Boolean(dataUri)); }
+function clearCompanyForm() { ['companyName', 'sellerName', 'taxId', 'phone', 'email', 'address', 'taxAddress', 'bankName', 'bankBranch', 'bankAccountName', 'bankAccountNumber', 'defaultCustomerName', 'defaultCustomerCompany', 'defaultCustomerEmail', 'defaultCustomerAddress', 'defaultCustomerTaxId'].forEach(id => { $(id).value = ''; }); state.editingCompanyId = ''; state.logoPath = ''; state.signaturePath = ''; setLogoPreview(null); setSignaturePreview(null); }
+function clearDocumentForm() { state.editingId = ''; state.sourceDocumentId = ''; state.attachmentPath = ''; state.attachmentName = ''; state.lines = [{ category: 'goods', description: '', quantity: 1, unitPrice: 0 }]; $('projectName').value = ''; $('customerName').value = ''; $('customerCompany').value = ''; $('customerEmail').value = ''; $('customerTaxId').value = ''; $('customerAddress').value = ''; $('validityDate').value = ''; $('issuedBy').value = ''; $('discountType').value = 'fixed'; $('discountValue').value = '0'; $('notes').value = ''; $('issueDate').value = ''; $('saveDocument').textContent = 'บันทึกและสร้าง PDF'; if ($('paymentDate')) $('paymentDate').value = ''; if ($('paymentMethod')) $('paymentMethod').value = ''; if ($('paymentStatus')) $('paymentStatus').value = ''; if ($('paymentAmount')) $('paymentAmount').value = ''; if ($('invoiceReference')) $('invoiceReference').value = ''; if ($('chequeNumber')) $('chequeNumber').value = ''; if ($('chequeBank')) $('chequeBank').value = ''; if ($('chequeDate')) $('chequeDate').value = ''; if ($('attachmentName')) $('attachmentName').textContent = 'ยังไม่ได้แนบไฟล์'; if ($('sourceDocumentPicker')) { $('sourceDocumentPicker').value = ''; loadSourceDocuments(); } updateProjectSuggestions(); renderLines(); updateSourceLocks(); updatePaymentFields(); }
+function openImageViewer(dataUri) { if (!dataUri) return; $('logoViewerImage').src = dataUri; $('logoViewer').hidden = false; $('closeLogoViewer').focus(); }
+function openLogoViewer() { openImageViewer(state.logoDataUri); }
+function closeLogoViewer() { $('logoViewer').hidden = true; $('logoViewerImage').removeAttribute('src'); }
 function calculatePreview() {
   const goodsTotal = state.lines.filter(line => line.category !== 'labor').reduce((sum, line) => sum + (Number(line.quantity) || 0) * (Number(line.unitPrice) || 0), 0);
   const laborTotal = state.lines.filter(line => line.category === 'labor').reduce((sum, line) => sum + (Number(line.quantity) || 0) * (Number(line.unitPrice) || 0), 0);
@@ -11,7 +88,7 @@ function calculatePreview() {
   const withholding = Math.max(laborTotal - (subtotal ? discount * laborTotal / subtotal : 0), 0) * 0.03;
   return { goodsTotal, laborTotal, subtotal, discount, withholding, payable: Math.max(subtotal - discount - withholding, 0) };
 }
-function renderTotals() { const totals = calculatePreview(); $('totalsPreview').innerHTML = `<div><span>สินค้า/วัสดุ</span><strong>${money(totals.goodsTotal)}</strong></div><div><span>ค่าแรง/บริการ</span><strong>${money(totals.laborTotal)}</strong></div><div><span>ส่วนลด</span><strong>-${money(totals.discount)}</strong></div><div><span>หัก ณ ที่จ่าย 3%</span><strong>-${money(totals.withholding)}</strong></div><div class="grand-total"><span>ยอดชำระ</span><strong>${money(totals.payable)}</strong></div>`; }
+function renderTotals() { const totals = calculatePreview(); const discountRow = totals.discount > 0 ? `<div><span>ส่วนลด</span><strong>-${money(totals.discount)}</strong></div>` : ''; $('totalsPreview').innerHTML = `<div><span>สินค้า/วัสดุ</span><strong>${money(totals.goodsTotal)}</strong></div><div><span>ค่าแรง/บริการ</span><strong>${money(totals.laborTotal)}</strong></div>${discountRow}<div><span>หัก ณ ที่จ่าย 3%</span><strong>-${money(totals.withholding)}</strong></div><div class="grand-total"><span>ยอดชำระ</span><strong>${money(totals.payable)}</strong></div>`; }
 
 function showView(name) {
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `${name}View`; });
@@ -19,50 +96,223 @@ function showView(name) {
 }
 function renderCompanies() {
   $('companyPicker').innerHTML = state.companies.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('') || '<option value="">เพิ่มบริษัทก่อน</option>';
-  const selectedHistoryCompany = state.companies.some(company => company.id === $('historyCompanyPicker').value) ? $('historyCompanyPicker').value : '';
-  $('historyCompanyPicker').innerHTML = '<option value="">เลือกบริษัทก่อน</option>' + state.companies.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('');
-  $('historyCompanyPicker').value = selectedHistoryCompany;
+  $('reportCompanyPicker').innerHTML = state.companies.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('') || '<option value="">เพิ่มบริษัทก่อน</option>';
+  if ($('taxCompanyPicker')) $('taxCompanyPicker').innerHTML = state.companies.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('') || '<option value="">เพิ่มบริษัทก่อน</option>';
   $('companyRows').innerHTML = state.companies.map(company => `<div class="company-row"><span>${escapeHtml(company.name)}</span><span><button type="button" data-edit-company="${escapeHtml(company.id)}">แก้ไข</button><button type="button" data-deactivate-company="${escapeHtml(company.id)}">ปิดใช้งาน</button></span></div>`).join('') || '<p>ยังไม่มีบริษัทที่ใช้งานอยู่</p>';
 }
 function fillCustomer(customer) { if (!customer) return; $('customerName').value = customer.name || ''; $('customerCompany').value = customer.company || ''; $('customerEmail').value = customer.email || ''; $('customerAddress').value = customer.address || ''; $('customerTaxId').value = customer.tax_id || ''; }
 function renderCustomers() { const companies = [...new Set(state.customers.map(customer => customer.company).filter(Boolean))]; if (!companies.includes(state.selectedCustomerCompany)) state.selectedCustomerCompany = companies[0] || ''; if (!companies.includes(state.selectedDocumentCustomerCompany)) state.selectedDocumentCustomerCompany = companies[0] || ''; $('companyCustomerPicker').innerHTML = companies.map(company => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join('') || '<option value="">ยังไม่มีบริษัทลูกค้า</option>'; $('companyCustomerPicker').value = state.selectedCustomerCompany; $('documentCustomerCompanyPicker').innerHTML = companies.map(company => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join('') || '<option value="">ยังไม่มีบริษัทลูกค้า</option>'; $('documentCustomerCompanyPicker').value = state.selectedDocumentCustomerCompany; renderDocumentCustomerPicker('', false); const visibleCustomers = state.customers.filter(customer => !state.selectedCustomerCompany || customer.company === state.selectedCustomerCompany); $('customerRows').innerHTML = visibleCustomers.map(customer => `<div class="customer-row"><div><strong>${escapeHtml(customer.company || 'ไม่ระบุบริษัท')}</strong><small>${escapeHtml(customer.name)}${customer.email ? ` · ${escapeHtml(customer.email)}` : ''}</small></div><button type="button" data-edit-customer="${escapeHtml(customer.id)}">แก้ไข</button></div>`).join('') || '<p>ยังไม่มีผู้ติดต่อของบริษัทนี้</p>'; renderCustomerCompanyOptions(); }
-function renderDocumentCustomerPicker(selectedCustomerId = '', fillForm = false) { const visibleCustomers = state.customers.filter(customer => !state.selectedDocumentCustomerCompany || customer.company === state.selectedDocumentCustomerCompany); $('customerPicker').innerHTML = visibleCustomers.map(customer => `<option value="${escapeHtml(customer.id)}">${escapeHtml(customer.name || customer.email)}</option>`).join('') || '<option value="">ยังไม่มีผู้ติดต่อ</option>'; const selected = visibleCustomers.find(customer => customer.id === selectedCustomerId) || visibleCustomers[0]; if (selected) { $('customerPicker').value = selected.id; if (fillForm) fillCustomer(selected); } }
+function renderDocumentCustomerPicker(selectedCustomerId = '', fillForm = false) { const visibleCustomers = state.customers.filter(customer => !state.selectedDocumentCustomerCompany || customer.company === state.selectedDocumentCustomerCompany); $('customerPicker').innerHTML = visibleCustomers.map(customer => `<option value="${escapeHtml(customer.id)}">${escapeHtml(customer.name || customer.email)}</option>`).join('') || '<option value="">ยังไม่มีผู้ติดต่อ</option>'; const selected = visibleCustomers.find(customer => customer.id === selectedCustomerId) || visibleCustomers[0]; if (selected) { $('customerPicker').value = selected.id; if (fillForm) fillCustomer(selected); } updateProjectSuggestions(); }
 function renderCustomerCompanyOptions() { const companies = [...new Set(state.customers.map(customer => customer.company).filter(Boolean))]; $('customerModalCompanyMode').innerHTML = '<option value="new">สร้างบริษัทใหม่</option>' + companies.map(company => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join(''); }
 async function loadCustomers(companyId, selectedCustomerId = '') { state.customers = companyId ? await window.quotationApp.listCustomers(companyId) : []; renderCustomers(); const selected = state.customers.find(customer => customer.id === selectedCustomerId) || state.customers[0]; if (selected) { state.selectedCustomerCompany = selected.company || ''; state.selectedDocumentCustomerCompany = selected.company || ''; $('companyCustomerPicker').value = state.selectedCustomerCompany; $('documentCustomerCompanyPicker').value = state.selectedDocumentCustomerCompany; renderCustomers(); renderDocumentCustomerPicker(selected.id, true); } }
 async function fillCustomerDefaults() { const company = state.companies.find(item => item.id === $('companyPicker').value); if (!company) return; state.editingCustomerId = ''; $('sellerPhone').value = company.phone || ''; $('issuedBy').value = company.seller_name || ''; await loadCustomers(company.id); if (!state.customers.length && company.customer_company) fillCustomer({ name: company.customer_name, company: company.customer_company, email: company.customer_email, address: company.customer_address, tax_id: company.customer_tax_id }); }
-function updateSellerFields() { state.editingCompanyId = ''; fillCustomerDefaults(); }
+function updateProjectSuggestions() { const customerCompany = ($('documentCustomerCompanyPicker')?.value || $('customerCompany')?.value || '').trim().toLocaleLowerCase(); const names = [...new Set(state.monitoring.filter(document => document.monitoring_status !== 'completed' && document.project_name && (!customerCompany || (document.customer_company || '').trim().toLocaleLowerCase() === customerCompany)).map(document => document.project_name.trim()))]; $('projectSuggestions').innerHTML = names.map(name => `<option value="${escapeHtml(name)}"></option>`).join(''); }
+function updateSellerFields() { state.editingCompanyId = ''; fillCustomerDefaults(); loadSourceDocuments(); loadMonitoring(); }
 function ensureCustomerModal() { if ($('customerModal')) return; document.body.insertAdjacentHTML('beforeend', `<div id="customerModal" class="modal" hidden><div class="modal-backdrop" data-close-customer-modal></div><section class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="customerModalTitle"><div class="modal-header"><div><span class="eyebrow">CUSTOMER DIRECTORY</span><h3 id="customerModalTitle">เพิ่มผู้ติดต่อ</h3></div><button type="button" class="modal-close" id="closeCustomerModal" aria-label="ปิด">×</button></div><p class="modal-help">เลือกบริษัทลูกค้าเดิมเพื่อใช้ข้อมูลเดิม หรือสร้างบริษัทใหม่</p><label>บริษัทลูกค้า<select id="customerModalCompanyMode"></select></label><div class="modal-grid"><label>Company ลูกค้า<input id="customerModalCompany"></label><label>Tax ID ลูกค้า<input id="customerModalTaxId"></label><label class="full-width">Address ลูกค้า<textarea id="customerModalAddress"></textarea></label><label>ชื่อผู้ติดต่อลูกค้า<input id="customerModalName"></label><label>E-mail ลูกค้า<input id="customerModalEmail" type="email"></label></div><p id="customerModalStatus" class="modal-status"></p><div class="modal-actions"><button type="button" class="button-secondary" id="cancelCustomerModal">ยกเลิก</button><button type="button" id="confirmCustomerModal">บันทึกผู้ติดต่อ</button></div></section></div>`); }
 function closeCustomerModal() { $('customerModal').hidden = true; $('customerModalStatus').textContent = ''; }
 function fillModalCompany(companyName) { const source = state.customers.find(customer => customer.company === companyName); $('customerModalCompany').value = companyName === 'new' ? '' : companyName || ''; $('customerModalTaxId').value = companyName === 'new' ? '' : source?.tax_id || ''; $('customerModalAddress').value = companyName === 'new' ? '' : source?.address || ''; }
 function openCustomerModal(mode = 'new', customer = null) { ensureCustomerModal(); state.customerModalMode = mode; state.editingCustomerId = mode === 'edit' ? customer?.id || '' : ''; renderCustomerCompanyOptions(); $('customerModalTitle').textContent = mode === 'edit' ? 'แก้ไขผู้ติดต่อ' : 'เพิ่มผู้ติดต่อ'; $('customerModalCompanyMode').value = mode === 'edit' ? customer?.company || 'new' : 'new'; fillModalCompany($('customerModalCompanyMode').value); $('customerModalName').value = mode === 'edit' ? customer?.name || '' : ''; $('customerModalEmail').value = mode === 'edit' ? customer?.email || '' : ''; $('customerModal').hidden = false; $('customerModalName').focus(); }
 async function saveCustomerFromModal() { const companyId = $('companyPicker').value; const name = $('customerModalName').value.trim(); const company = $('customerModalCompany').value.trim(); const email = $('customerModalEmail').value.trim(); if (!companyId || !company || !name || !email) { $('customerModalStatus').textContent = 'กรุณากรอก Company ลูกค้า ชื่อผู้ติดต่อ และ E-mail'; return; } try { const saved = await window.quotationApp.saveCustomer(companyId, { id: state.editingCustomerId || undefined, name, company, email, address: $('customerModalAddress').value.trim(), taxId: $('customerModalTaxId').value.trim() }); await loadCustomers(companyId, saved.id); closeCustomerModal(); $('companyStatus').textContent = state.customerModalMode === 'edit' ? 'แก้ไขผู้ติดต่อแล้ว' : 'เพิ่มผู้ติดต่อแล้ว'; } catch (error) { $('customerModalStatus').textContent = error.message; } }
 function renderLines() {
-  $('lineEditor').innerHTML = state.lines.map((line, index) => `<div class="line-row"><span class="item-number">${index + 1}</span><div><select data-index="${index}" data-key="category"><option value="goods" ${line.category === 'goods' ? 'selected' : ''}>สินค้า/วัสดุ</option><option value="labor" ${line.category === 'labor' ? 'selected' : ''}>ค่าแรง/บริการ</option></select><input data-index="${index}" data-key="description" placeholder="รายละเอียด" value="${escapeHtml(line.description)}"></div><input data-index="${index}" data-key="quantity" type="number" min="0" step="0.01" value="${line.quantity}"><input data-index="${index}" data-key="unitPrice" type="number" min="0" step="0.01" value="${line.unitPrice}"><output>${money((Number(line.quantity) || 0) * (Number(line.unitPrice) || 0))}</output><button type="button" data-remove="${index}" aria-label="ลบรายการ">ลบ</button></div>`).join('');
+  state.lines.forEach(line => { line.quantity = Math.max(0, Math.round(Number(line.quantity) || 0)); });
+  const locked = Boolean(state.sourceDocumentId && sourceTypeFor($('documentType').value));
+  $('lineEditor').innerHTML = state.lines.map((line, index) => `<div class="line-row"><span class="item-number">${index + 1}</span><div><select data-index="${index}" data-key="category" ${locked ? 'disabled' : ''}><option value="goods" ${line.category === 'goods' ? 'selected' : ''}>Goods &amp; Equipment</option><option value="labor" ${line.category === 'labor' ? 'selected' : ''}>Labor &amp; Services</option></select><input data-index="${index}" data-key="description" placeholder="รายละเอียด" value="${escapeHtml(line.description)}" ${locked ? 'readonly' : ''}></div><input data-index="${index}" data-key="quantity" type="number" min="0" step="1" value="${line.quantity}" ${locked ? 'readonly' : ''}><input data-index="${index}" data-key="unitPrice" type="number" min="0" step="0.01" value="${line.unitPrice}" ${locked ? 'readonly' : ''}><output>${money((Number(line.quantity) || 0) * (Number(line.unitPrice) || 0))}</output><button type="button" data-remove="${index}" aria-label="ลบรายการ" ${locked ? 'disabled' : ''}>ลบ</button></div>`).join('');
+  $('addLine').disabled = locked;
   renderTotals();
 }
 function renderHistory() {
-  $('historyRows').innerHTML = state.documents.map(document => `<tr><td>${escapeHtml(document.issue_date)}</td><td>${escapeHtml(document.type)}</td><td>${escapeHtml(document.number)}</td><td>${document.revision}</td><td>${escapeHtml(document.customer_name)}</td><td class="right">${money(document.payable)}</td><td><button type="button" data-open-pdf="${escapeHtml(document.pdf_path)}">PDF</button><button type="button" data-edit-document="${escapeHtml(document.id)}">แก้ไข</button></td></tr>`).join('') || '<tr><td colspan="7">ยังไม่มีเอกสาร</td></tr>';
+  const header = document.querySelector('.history-table thead tr');
+  if (header && !header.querySelector('[data-project-column]')) header.querySelector('th:nth-child(5)')?.insertAdjacentHTML('beforebegin', '<th data-project-column>Project</th>');
+  if (header && !header.querySelector('[data-quotation-column]')) header.querySelector('th:nth-child(6)')?.insertAdjacentHTML('beforebegin', '<th data-quotation-column>เอกสารอ้างอิง</th>');
+  const groups = [...state.documents.reduce((map, document) => { const items = map.get(document.number) || []; items.push(document); map.set(document.number, items); return map; }, new Map()).values()];
+  const isEditLocked = document => Boolean(document.edit_locked || (document.type === 'quotation' && document.reference_type === 'invoice') || (document.type === 'invoice' && document.reference_type === 'receipt'));
+  const actions = document => { const locked = isEditLocked(document); return `<button type="button" data-open-pdf="${escapeHtml(document.pdf_path)}">PDF</button><button type="button" ${locked ? `disabled title="${document.type === 'quotation' ? 'ลบ Invoice ก่อนแก้ไข Quotation' : 'ลบ Receipt ก่อนแก้ไข Invoice'}"` : `data-edit-document="${escapeHtml(document.id)}"`}>แก้ไข</button><button type="button" data-delete-document="${escapeHtml(document.id)}">ลบ</button>`; };
+  $('historyRows').innerHTML = groups.map((documents, groupIndex) => {
+    const ordered = documents.slice().sort((first, second) => Number(second.revision) - Number(first.revision));
+    const latest = ordered[0];
+    const older = ordered.slice(1);
+    const group = `revision-${groupIndex}`;
+    const toggle = older.length ? `<button type="button" class="revision-toggle" data-toggle-revisions="${group}">ดู Revision (${older.length})</button>` : '';
+    const typeBadge = document => `<span class="document-type-badge ${escapeHtml(document.type)}">${escapeHtml(documentTypeLabel(document.type))}</span>`;
+    const documentReference = document => { const referenceNumber = document.reference_number || document.quotation_number || document.invoice_reference || ''; const referenceId = document.reference_id || document.quotation_id || ''; const referenceType = document.reference_type || (document.quotation_number ? 'quotation' : document.invoice_reference ? 'invoice' : ''); const referenceLocked = document.reference_edit_locked; return referenceNumber ? `<button type="button" class="reference-button" ${referenceLocked ? 'disabled title="ลบ Invoice ก่อนแก้ไข Quotation"' : referenceId ? `data-edit-document="${escapeHtml(referenceId)}"` : ''}>${escapeHtml(documentTypeLabel(referenceType))} ${escapeHtml(referenceNumber)}</button>` : '-'; };
+    const latestRow = `<tr><td>${escapeHtml(latest.issue_date)}</td><td>${typeBadge(latest)}</td><td>${escapeHtml(documentNumberLabel(latest))}</td><td>${latest.revision}</td><td>${escapeHtml(latest.project_name || '-')}</td><td>${documentReference(latest)}</td><td>${escapeHtml(latest.customer_name)}</td><td class="right">${money(latest.payable)}</td><td>${actions(latest)}${toggle}</td></tr>`;
+    const olderRows = older.map(document => `<tr class="revision-detail" data-revision-group="${group}" hidden><td>${escapeHtml(document.issue_date)}</td><td>${typeBadge(document)}</td><td>${escapeHtml(documentNumberLabel(document))}</td><td>Rev.${document.revision}</td><td>${escapeHtml(document.project_name || '-')}</td><td>${documentReference(document)}</td><td>${escapeHtml(document.customer_name)}</td><td class="right">${money(document.payable)}</td><td>${actions(document)}</td></tr>`).join('');
+    return latestRow + olderRows;
+  }).join('') || '<tr><td colspan="9">ยังไม่มีเอกสาร</td></tr>';
 }
-async function loadCompanies() { state.companies = await window.quotationApp.listCompanies(); renderCompanies(); updateSellerFields(); }
+function renderMonitoring() {
+  const labels = { quotation_pending_invoice: 'รอสร้าง Invoice', invoice_pending_receipt: 'รอสร้าง Receipt', receipt_pending_withholding_certificate: 'รอออก 50 ทวิ', completed: 'เสร็จแล้ว' };
+  const stageMap = { quotation: 1, invoice: 2, receipt: 3, withholding_certificate: 4 };
+  const grouped = [...state.monitoring.reduce((map, document) => { const key = `${document.company_id || document.company_name || ''}|${document.customer_company || document.customer_name || ''}|${(document.project_name || 'ไม่ระบุโปรเจกต์').trim().toLocaleLowerCase()}`; const items = map.get(key) || []; items.push(document); map.set(key, items); return map; }, new Map()).values()];
+  const pending = state.monitoring.filter(document => document.monitoring_status !== 'completed').length;
+  $('metricCompanies').textContent = state.companies.length;
+  $('metricProjects').textContent = grouped.length;
+  $('metricDocuments').textContent = state.monitoring.length;
+  $('metricPending').textContent = pending;
+  $('dashboardUpdated').textContent = `อัปเดต ${new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}`;
+  $('monitoringRows').innerHTML = grouped.map(documents => {
+    const document = documents.slice().sort((first, second) => Number(second.revision) - Number(first.revision))[0];
+    const currentStage = stageMap[document.type] || 1;
+    const statusClass = document.monitoring_status === 'completed' ? 'is-complete' : 'is-pending';
+    const stages = ['quotation', 'invoice', 'receipt', 'withholding_certificate'];
+    const stageLabels = { quotation: 'Quotation', invoice: 'Invoice', receipt: 'Receipt', withholding_certificate: '50 ทวิ' };
+    const stageCounts = stages.reduce((counts, stage) => { counts[stage] = documents.filter(item => item.type === stage).length; return counts; }, {});
+    const latestByType = stages.reduce((map, stage) => {
+      const latest = documents.filter(item => item.type === stage).sort((first, second) => Number(second.revision) - Number(first.revision))[0];
+      if (latest) map[stage] = latest;
+      return map;
+    }, {});
+    const documentTrail = stages.map((stage, index) => {
+      const stageDocument = latestByType[stage];
+      const isAvailable = Boolean(stageDocument);
+      const isNext = !isAvailable && index === currentStage;
+      const stageClass = `${index + 1 <= currentStage ? 'is-done' : ''} ${index + 1 === currentStage ? 'is-current' : ''} ${isAvailable || isNext ? 'is-clickable' : 'is-disabled'}`;
+      const stageData = isAvailable ? `data-monitoring-stage="${escapeHtml(stageDocument.id)}"` : isNext ? `data-monitoring-stage="${escapeHtml(document.id)}" data-monitoring-create="true"` : '';
+      const stageText = `${stageLabels[stage]} (${stageCounts[stage] || 0})`;
+      return `<button type="button" class="trail-step ${stageClass}" ${stageData} aria-label="${escapeHtml(stageText)}${isNext ? ' สร้าง' : isAvailable ? ' เปิดเอกสาร' : ''}" ${isAvailable || isNext ? '' : 'disabled'}><i>${index + 1 <= currentStage ? '✓' : index + 1}</i><span>${stageText}</span></button>`;
+    }).join('<span class="document-arrow" aria-hidden="true">→</span>');
+    const quotationChoices = documents.filter(item => item.type === 'quotation').sort((first, second) => `${second.issue_date}|${second.updated_at}|${second.revision}`.localeCompare(`${first.issue_date}|${first.updated_at}|${first.revision}`));
+    const documentPairs = quotationChoices.map(quotation => {
+      const invoice = quotation.linkedInvoice;
+      const invoiceAction = invoice ? `<button type="button" class="project-document-link invoice" data-monitoring-stage="${escapeHtml(invoice.id)}">Invoice ${escapeHtml(invoice.number)} Rev.${escapeHtml(invoice.revision)}</button>` : `<button type="button" class="project-document-link pending" data-monitoring-create-document="${escapeHtml(quotation.id)}">รอสร้าง Invoice</button>`;
+      const receipt = invoice?.linkedReceipt;
+      const receiptAction = invoice ? (receipt ? `<button type="button" class="project-document-link receipt" data-monitoring-stage="${escapeHtml(receipt.id)}">Receipt ${escapeHtml(receipt.number)} Rev.${escapeHtml(receipt.revision)}</button>` : `<button type="button" class="project-document-link pending" data-monitoring-create-document="${escapeHtml(invoice.id)}">รอสร้าง Receipt</button>`) : '';
+      return `<div class="project-document-pair"><button type="button" class="project-document-link quotation" data-monitoring-stage="${escapeHtml(quotation.id)}">Quotation ${escapeHtml(quotation.number)} Rev.${escapeHtml(quotation.revision)}</button><span class="document-arrow" aria-hidden="true">→</span>${invoiceAction}${receiptAction ? '<span class="document-arrow" aria-hidden="true">→</span>' + receiptAction : ''}</div>`;
+    }).join('');
+    const status = document.monitoring_status === 'completed' ? `<span class="project-status ${statusClass}">${escapeHtml(labels[document.monitoring_status] || document.monitoring_status)}</span>` : `<button type="button" class="project-status ${statusClass}" data-monitoring-create-document="${escapeHtml(document.id)}">${escapeHtml(labels[document.monitoring_status] || document.monitoring_status)}</button>`;
+    return `<article class="project-card ${statusClass}"><div class="project-card-top"><div><span class="company-kicker">${escapeHtml(document.company_name || 'บริษัทผู้ขาย')}</span><h4>${escapeHtml(document.customer_company || document.customer_name || 'ไม่ระบุลูกค้า')}</h4><p>${escapeHtml(document.project_name || 'ไม่ระบุชื่อโปรเจกต์')}</p></div>${status}</div><div class="project-meta"><span><small>เอกสารล่าสุด</small><strong>${escapeHtml(documentTypeLabel(document.type))} ${escapeHtml(documentNumberLabel(document))}</strong></span><span><small>ยอดชำระ</small><strong>${money(document.payable)}</strong></span></div><div class="document-trail" aria-label="สถานะเอกสาร">${documentTrail}</div>${documentPairs}<div class="project-card-footer"><span>${documents.length} เอกสารในโปรเจกต์นี้</span></div></article>`;
+  }).join('') || '<div class="dashboard-empty"><strong>ยังไม่มีโปรเจกต์ที่ต้องติดตาม</strong><span>สร้าง Quotation แรกเพื่อเริ่มดูสถานะงานที่นี่</span></div>';
+}
+async function loadMonitoring() { const documents = await window.quotationApp.listMonitoring(''); state.monitoring = await Promise.all(documents.map(async document => { if (document.type !== 'quotation') return document; const linked = await window.quotationApp.listLinkedDocuments(document.id, 'outgoing'); const linkedInvoice = linked.find(item => item.type === 'invoice') || null; const linkedReceipt = linkedInvoice ? (await window.quotationApp.listLinkedDocuments(linkedInvoice.id, 'outgoing')).find(item => item.type === 'receipt') || null : null; return { ...document, linkedInvoice: linkedInvoice ? { ...linkedInvoice, linkedReceipt } : null }; })); renderMonitoring(); updateProjectSuggestions(); }
+async function loadCompanies() { state.companies = await window.quotationApp.listCompanies(); renderCompanies(); updateSellerFields(); await loadReports(); }
+async function loadCustomerCompanies() { const selected = $('historyCompanyPicker').value; const companies = await window.quotationApp.listCustomerCompanies(); $('historyCompanyPicker').innerHTML = '<option value="">เลือกบริษัทลูกค้าก่อน</option>' + companies.map(company => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join(''); $('historyCompanyPicker').value = companies.includes(selected) ? selected : ''; }
 async function loadDocuments() {
-  const companyId = $('historyCompanyPicker').value;
-  const hasCompany = Boolean(companyId);
+  const customerCompany = $('historyCompanyPicker').value;
+  const hasCompany = Boolean(customerCompany);
   $('historyTypePicker').disabled = !hasCompany;
+  $('historyNumberFilter').disabled = !hasCompany;
   $('historyCustomerFilter').disabled = !hasCompany;
-  state.documents = hasCompany ? await window.quotationApp.listDocuments({ companyId, type: $('historyTypePicker').value, customer: $('historyCustomerFilter').value }) : [];
+  state.documents = hasCompany ? await window.quotationApp.listDocuments({ customerCompany, type: $('historyTypePicker').value, number: $('historyNumberFilter').value, customer: $('historyCustomerFilter').value }) : [];
+  if (state.documents.length) {
+    state.documents = await Promise.all(state.documents.map(async document => {
+      if (document.reference_number || document.quotation_number || document.invoice_reference) return document;
+      const fullDocument = await window.quotationApp.getDocument(document.id);
+      const source = fullDocument?.linkedDocuments?.find(item => item.type === 'quotation' || item.type === 'invoice');
+      return source ? { ...document, reference_number: source.number, reference_id: source.id, reference_type: source.type } : document;
+    }));
+  }
   renderHistory();
 }
-document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => { showView(button.dataset.view); if (button.dataset.view === 'history') loadDocuments(); }));
+function reportMoney(value) { return money(value); }
+function ensureTaxView() {
+  if ($('taxView')) return;
+  $('refreshReports')?.remove();
+  const reportTaxPanel = $('withholdingRows')?.closest('.report-panel');
+  if (reportTaxPanel) { reportTaxPanel.hidden = true; reportTaxPanel.parentElement.classList.add('finance-only-layout'); }
+  $('reportsView').insertAdjacentHTML('afterend', '<section id="taxView" class="view" hidden><div class="section-heading"><div><span class="eyebrow">PERSONAL INCOME TAX</span><h2>รายงานภาษี 50 ทวิ</h2><p>สรุปเงินได้ที่บริษัทหัก ณ ที่จ่าย 3% จากคุณ เพื่อเตรียมยื่นภาษีบุคคลธรรมดา</p></div></div><div class="report-filters"><label>บริษัทผู้ขาย<select id="taxCompanyPicker"></select></label><label>ปีภาษี<input id="taxYear" type="number" min="2000" step="1"></label><label>เลือก Project<select id="taxProjectPicker"><option value="">รวมทุก Project</option></select></label></div><div class="report-metrics"><article><span>เงินได้รวมตาม 50 ทวิ</span><strong id="taxIncome">0.00</strong></article><article><span>ภาษีหัก ณ ที่จ่าย 3%</span><strong id="taxWithholding">0.00</strong></article><article><span>เงินรับสุทธิ</span><strong id="taxNetReceived">0.00</strong></article><article><span>จำนวนเอกสาร</span><strong id="taxCount">0</strong></article></div><section class="report-panel"><h3>รายการ 50 ทวิ</h3><div class="history-table-wrap"><table class="history-table"><thead><tr><th>วันที่</th><th>เลขที่</th><th>ผู้จ่ายเงิน</th><th>Project</th><th>เงินได้ก่อนหัก</th><th>หัก 3%</th><th>รับสุทธิ</th></tr></thead><tbody id="taxRows"></tbody></table></div></section></section>');
+  $('taxYear').value = new Date().getFullYear();
+  $('taxCompanyPicker').innerHTML = state.companies.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('') || '<option value="">เพิ่มบริษัทก่อน</option>';
+  $('taxCompanyPicker').addEventListener('change', loadTaxReport); $('taxYear').addEventListener('change', loadTaxReport); $('taxProjectPicker').addEventListener('change', loadTaxReport);
+}
+function ensureExpenseModal() {
+  if ($('expenseModal')) return;
+  const form = $('expenseForm'); if (!form) return; form.hidden = false;
+  const expensePanel = form.closest('.report-panel'); const expenseTable = $('expenseRows')?.closest('.history-table-wrap'); const addButton = $('addExpense');
+  document.body.insertAdjacentHTML('beforeend', '<div id="expenseModal" class="modal expense-modal" hidden><div class="modal-backdrop" data-close-expense-modal></div><section class="modal-panel expense-modal-panel" role="dialog" aria-modal="true" aria-labelledby="expenseModalTitle"><div class="modal-header"><div><span class="eyebrow">PROJECT EXPENSE</span><h3 id="expenseModalTitle">เพิ่มรายจ่าย</h3></div><button id="closeExpenseModal" class="modal-close" type="button" aria-label="ปิด">×</button></div><p class="modal-help">เลือก Project ก่อน แล้วกรอกรายจ่ายของ Project นั้น</p><div id="expenseModalContent"></div></section></div>');
+  $('expenseModalContent').appendChild(form);
+  if (expenseTable) { $('expenseModalContent').insertAdjacentHTML('beforeend', '<h4 class="expense-list-title">รายการรายจ่ายของ Project</h4>'); $('expenseModalContent').appendChild(expenseTable); }
+  if (expensePanel) expensePanel.parentElement.hidden = true;
+  if (addButton) { addButton.classList.add('top-expense-button'); addButton.type = 'button'; $('reportsView').querySelector('.section-heading').appendChild(addButton); }
+  $('expenseProjectPicker')?.remove();
+  form.insertAdjacentHTML('afterbegin', '<label>เลือก Project<select id="expenseProjectPicker"></select></label>');
+  $('closeExpenseModal').addEventListener('click', () => toggleExpenseForm(false)); $('expenseModal').addEventListener('click', event => { if (event.target.dataset.closeExpenseModal !== undefined) toggleExpenseForm(false); });
+}
+const expenseCategoryLabel = category => ({ labor: 'ค่าแรง', materials: 'ค่าวัสดุ/อุปกรณ์', transport: 'ค่าขนส่ง', other: 'ค่าใช้จ่ายอื่น ๆ' }[category] || category);
+async function loadTaxReport() {
+  ensureTaxView(); const companyId = $('taxCompanyPicker').value; const year = Number($('taxYear').value) || new Date().getFullYear(); const projects = companyId ? await window.quotationApp.listProjects(companyId) : []; const selected = $('taxProjectPicker').value;
+  $('taxProjectPicker').innerHTML = '<option value="">รวมทุก Project</option>' + projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join(''); $('taxProjectPicker').value = projects.some(project => project.id === selected) ? selected : '';
+  const report = await window.quotationApp.getWithholdingReport({ companyId, year }); const rows = $('taxProjectPicker').value ? report.rows.filter(row => row.projectId === $('taxProjectPicker').value) : report.rows; const totals = rows.reduce((sum, row) => ({ income: sum.income + row.income, withholdingTax: sum.withholdingTax + row.withholdingTax, netReceived: sum.netReceived + row.netReceived }), { income: 0, withholdingTax: 0, netReceived: 0 });
+  $('taxIncome').textContent = reportMoney(totals.income); $('taxWithholding').textContent = reportMoney(totals.withholdingTax); $('taxNetReceived').textContent = reportMoney(totals.netReceived); $('taxCount').textContent = rows.length; $('taxRows').innerHTML = rows.map(row => `<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.number)}</td><td>${escapeHtml(row.companyName || '-')}</td><td>${escapeHtml(row.projectName)}</td><td class="right">${reportMoney(row.income)}</td><td class="right">${reportMoney(row.withholdingTax)}</td><td class="right">${reportMoney(row.netReceived)}</td></tr>`).join('') || '<tr><td colspan="7">ยังไม่มีเอกสาร 50 ทวิในปีนี้</td></tr>';
+}
+let editingExpenseId = '';
+function renderReports(report, withholding, expenses) {
+  const selectedProject = $('reportProjectPicker').value;
+  const rows = selectedProject ? report.rows.filter(row => row.projectId === selectedProject) : report.rows;
+  const totals = rows.reduce((sum, row) => ({ income: sum.income + row.total.income, expense: sum.expense + row.total.expense, net: sum.net + row.total.net }), { income: 0, expense: 0, net: 0 });
+  const taxRows = selectedProject ? withholding.rows.filter(row => row.projectId === selectedProject) : withholding.rows;
+  const taxTotals = taxRows.reduce((sum, row) => ({ income: sum.income + row.income, withholdingTax: sum.withholdingTax + row.withholdingTax }), { income: 0, withholdingTax: 0 });
+  $('reportIncome').textContent = reportMoney(taxTotals.income);
+  $('reportWithholding').textContent = reportMoney(taxTotals.withholdingTax);
+  $('reportExpense').textContent = reportMoney(totals.expense);
+  $('reportNet').textContent = reportMoney(totals.net);
+  $('addExpense').disabled = false;
+  const visibleExpenses = selectedProject ? expenses.filter(expense => expense.project_id === selectedProject) : expenses;
+  window.currentReportExpenses = expenses;
+  const expenseHeader = $('expenseRows').closest('table').querySelector('tr'); if (expenseHeader && !expenseHeader.querySelector('[data-expense-action]')) expenseHeader.insertAdjacentHTML('beforeend', '<th data-expense-action>การทำงาน</th>');
+  $('expenseRows').innerHTML = visibleExpenses.map(expense => `<tr><td>${escapeHtml(expense.expense_date)}</td><td>${escapeHtml(expenseCategoryLabel(expense.category))}</td><td>${escapeHtml(expense.description)}</td><td>${escapeHtml(expense.vendor_name || '-')}</td><td class="right">${reportMoney(expense.amount)}</td><td><button type="button" data-edit-expense="${escapeHtml(expense.id)}">แก้ไข</button></td></tr>`).join('') || '<tr><td colspan="6">ยังไม่มีรายจ่าย</td></tr>';
+  $('withholdingRows').innerHTML = taxRows.map(row => `<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.number)}</td><td>${escapeHtml(row.companyName || '-')}</td><td>${escapeHtml(row.projectName)}</td><td class="right">${reportMoney(row.income)}</td><td class="right">${reportMoney(row.withholdingTax)}</td></tr>`).join('') || '<tr><td colspan="6">ยังไม่มีเอกสาร 50 ทวิในปีนี้</td></tr>';
+  const monthly = rows.reduce((months, row) => { row.months.forEach(month => { months[month.month - 1].income += month.income; months[month.month - 1].expense += month.expense; }); return months; }, Array.from({ length: 12 }, (_value, index) => ({ month: index + 1, income: 0, expense: 0 })));
+  const monthLabels = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+  const maximum = Math.max(1, ...monthly.flatMap(month => [month.income, month.expense, Math.max(month.income - month.expense, 0)]));
+  $('monthlyReportChart').innerHTML = monthly.map((month, index) => { const net = month.income - month.expense; const bar = (value, className) => `<span class="chart-bar ${className}" style="height:${Math.max(value, 0) / maximum * 100}%" title="${escapeHtml(monthLabels[index])}: ${reportMoney(value)} บาท"></span>`; return `<div class="chart-column"><div class="chart-values"><strong>${reportMoney(net)}</strong><span>${reportMoney(month.income)}</span><span>${reportMoney(month.expense)}</span></div><div class="chart-bars">${bar(month.income, 'income-bar')}${bar(month.expense, 'expense-bar')}${bar(net, 'net-bar')}</div><small>${monthLabels[index]}</small></div>`; }).join('');
+}
+async function loadReports() {
+  const companyId = $('reportCompanyPicker').value;
+  const year = Number($('reportYear').value) || new Date().getFullYear();
+  state.projects = companyId ? await window.quotationApp.listProjects(companyId) : [];
+  const selected = $('reportProjectPicker').value;
+  $('reportProjectPicker').innerHTML = '<option value="">รวมทุก Project</option>' + state.projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join('');
+  $('reportProjectPicker').value = state.projects.some(project => project.id === selected) ? selected : '';
+  const [report, withholding, expenses] = await Promise.all([
+    window.quotationApp.getProjectFinancialReport({ companyId, year }),
+    window.quotationApp.getWithholdingReport({ companyId, year }),
+    window.quotationApp.listExpenses({ companyId, year, projectId: $('reportProjectPicker').value || undefined })
+  ]);
+  renderReports(report, withholding, expenses);
+}
+function clearExpenseForm() { editingExpenseId = ''; $('expenseModalTitle').textContent = 'เพิ่มรายจ่าย'; ['expenseDate', 'expenseDescription', 'expenseVendor', 'expenseAmount', 'expenseNotes'].forEach(id => { $(id).value = ''; }); $('expenseCategory').value = 'labor'; }
+async function saveExpenseFromForm() {
+  const companyId = $('reportCompanyPicker').value; const projectId = $('expenseProjectPicker').value;
+  if (!projectId) { showToast('กรุณาเลือก Project ก่อนบันทึกรายจ่าย'); return; }
+  const expenseDate = $('expenseDate').value;
+  const description = $('expenseDescription').value.trim();
+  const amount = Number($('expenseAmount').value);
+  if (!expenseDate || !description || !Number.isFinite(amount) || amount <= 0) { showToast('กรุณากรอกวันที่ รายละเอียด และจำนวนเงินให้ถูกต้อง'); return; }
+  try {
+    await window.quotationApp.saveExpense({ id: editingExpenseId || undefined, companyId, projectId, expenseDate, category: $('expenseCategory').value, description, vendorName: $('expenseVendor').value.trim(), amount, notes: $('expenseNotes').value.trim() });
+    clearExpenseForm(); toggleExpenseForm(false); showToast('บันทึกรายจ่ายแล้ว'); await loadReports();
+  } catch (error) { showToast(error.message); }
+}
+ensureTaxView();
+ensureExpenseModal();
+['refreshMonitoring', 'refreshHistory', 'refreshReports'].forEach(id => $(id)?.remove());
+document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => { if (button.dataset.view === 'document') { clearDocumentForm(); state.customers = []; state.selectedDocumentCustomerCompany = ''; $('companyPicker').value = ''; $('documentCustomerCompanyPicker').innerHTML = '<option value="">เลือกบริษัทลูกค้าก่อน</option>'; $('customerPicker').innerHTML = '<option value="">เลือกผู้ติดต่อ</option>'; $('sellerPhone').value = ''; $('issuedBy').value = ''; } showView(button.dataset.view); if (button.dataset.view === 'history') loadDocuments(); if (button.dataset.view === 'dashboard') loadMonitoring(); if (button.dataset.view === 'reports') loadReports(); if (button.dataset.view === 'tax') loadTaxReport(); }));
 $('companyRows').addEventListener('click', async event => { const id = event.target.dataset.deactivateCompany; if (!id) return; if (!confirm('ต้องการปิดใช้งานบริษัทนี้หรือไม่ ข้อมูลเดิมจะยังคงอยู่')) return; await window.quotationApp.deactivateCompany(id); await loadCompanies(); $('companyStatus').textContent = 'ปิดใช้งานบริษัทแล้ว ข้อมูลเดิมยังคงอยู่'; });
-$('companyRows').addEventListener('click', event => { const id = event.target.dataset.editCompany; if (!id) return; const company = state.companies.find(item => item.id === id); if (!company) return; state.editingCompanyId = company.id; state.logoPath = company.logo_path || ''; $('companyPicker').value = company.id; $('companyName').value = company.name || ''; $('sellerName').value = company.seller_name || ''; $('taxId').value = company.tax_id || ''; $('phone').value = company.phone || ''; $('email').value = company.email || ''; $('address').value = company.address || ''; $('defaultCustomerName').value = company.customer_name || ''; $('defaultCustomerCompany').value = company.customer_company || ''; $('defaultCustomerEmail').value = company.customer_email || ''; $('defaultCustomerAddress').value = company.customer_address || ''; $('defaultCustomerTaxId').value = company.customer_tax_id || ''; loadCustomers(company.id); showView('company'); });
-$('lineEditor').addEventListener('input', event => { const index = event.target.dataset.index; const key = event.target.dataset.key; if (index !== undefined && key) { state.lines[index][key] = key === 'description' || key === 'category' ? event.target.value : Number(event.target.value); renderTotals(); } });
+$('companyRows').addEventListener('click', async event => { const id = event.target.dataset.editCompany; if (!id) return; const company = state.companies.find(item => item.id === id); if (!company) return; ensureBankFields(); state.editingCompanyId = company.id; state.logoPath = company.logo_path || ''; state.signaturePath = company.signature_path || ''; $('companyPicker').value = company.id; $('companyName').value = company.name || ''; $('sellerName').value = company.seller_name || ''; $('taxId').value = company.tax_id || ''; $('phone').value = company.phone || ''; $('email').value = company.email || ''; $('address').value = company.address || ''; $('taxAddress').value = company.tax_address || company.address || ''; $('bankName').value = company.bank_name || ''; $('bankBranch').value = company.bank_branch || ''; $('bankAccountName').value = company.bank_account_name || ''; $('bankAccountNumber').value = company.bank_account_number || ''; $('defaultCustomerName').value = company.customer_name || ''; $('defaultCustomerCompany').value = company.customer_company || ''; $('defaultCustomerEmail').value = company.customer_email || ''; $('defaultCustomerAddress').value = company.customer_address || ''; $('defaultCustomerTaxId').value = company.customer_tax_id || ''; setLogoPreview(await window.quotationApp.readLogo(company.logo_path)); setSignaturePreview(await window.quotationApp.readLogo(company.signature_path)); loadCustomers(company.id); showView('company'); });
+$('lineEditor').addEventListener('input', event => { const index = event.target.dataset.index; const key = event.target.dataset.key; if (index !== undefined && key) { state.lines[index][key] = key === 'description' || key === 'category' ? event.target.value : Number(event.target.value); const row = event.target.closest('.line-row'); const total = row?.querySelector('output'); if (total) total.textContent = money((Number(state.lines[index].quantity) || 0) * (Number(state.lines[index].unitPrice) || 0)); renderTotals(); } });
 $('lineEditor').addEventListener('click', event => { const index = event.target.dataset.remove; if (index !== undefined && state.lines.length > 1) { state.lines.splice(Number(index), 1); renderLines(); } });
 $('addLine').addEventListener('click', () => { state.lines.push({ category: 'goods', description: '', quantity: 1, unitPrice: 0 }); renderLines(); });
+$('lineEditor').addEventListener('input', event => { if (event.target.dataset.key !== 'quantity') return; const value = Math.max(0, Math.round(Number(event.target.value) || 0)); event.target.value = value; });
+$('lineEditor').addEventListener('change', event => {
+  if (event.target.dataset.key !== 'quantity') return;
+  const index = Number(event.target.dataset.index);
+  const value = Math.max(0, Math.round(Number(event.target.value) || 0));
+  event.target.value = value;
+  state.lines[index].quantity = value;
+  const row = event.target.closest('.line-row');
+  const total = row?.querySelector('output');
+  if (total) total.textContent = money(value * (Number(state.lines[index].unitPrice) || 0));
+  renderTotals();
+});
 $('discountType').addEventListener('change', renderTotals);
 $('discountValue').addEventListener('input', renderTotals);
 $('companyPicker').addEventListener('change', updateSellerFields);
-$('customerPicker').addEventListener('change', () => fillCustomer(state.customers.find(customer => customer.id === $('customerPicker').value)));
+ensureProjectField();
+$('documentType').addEventListener('change', () => { state.sourceDocumentId = ''; if ($('sourceDocumentPicker')) $('sourceDocumentPicker').value = ''; ensureDocumentTypeOptions(); updateWithholdingFields(); updatePaymentFields(); updateSourceLocks(); loadSourceDocuments(); });
+document.addEventListener('click', async event => { if (event.target.id !== 'chooseAttachment') return; const file = await window.quotationApp.chooseAttachment(); if (!file) return; state.attachmentPath = file.path; state.attachmentName = file.name; $('attachmentName').textContent = file.name; });
+$('customerPicker').addEventListener('change', () => { fillCustomer(state.customers.find(customer => customer.id === $('customerPicker').value)); updateProjectSuggestions(); });
 ensureCustomerModal();
+ensureSignatureField();
 $('companyCustomerPicker').addEventListener('change', () => { state.selectedCustomerCompany = $('companyCustomerPicker').value; renderCustomers(); });
 $('documentCustomerCompanyPicker').addEventListener('change', () => { state.selectedDocumentCustomerCompany = $('documentCustomerCompanyPicker').value; renderDocumentCustomerPicker('', true); });
 $('customerRows').addEventListener('click', event => { const customer = state.customers.find(item => item.id === event.target.dataset.editCustomer); if (customer) openCustomerModal('edit', customer); });
@@ -73,8 +323,18 @@ $('customerModalCompanyMode').addEventListener('change', () => { fillModalCompan
 ['closeCustomerModal', 'cancelCustomerModal'].forEach(id => $(id).addEventListener('click', closeCustomerModal));
 $('customerModal').addEventListener('click', event => { if (event.target.dataset.closeCustomerModal !== undefined) closeCustomerModal(); });
 $('confirmCustomerModal').addEventListener('click', saveCustomerFromModal);
-$('chooseLogo').addEventListener('click', async () => { const logo = await window.quotationApp.chooseLogo(); if (logo) { state.logoPath = logo.path; $('logoPreview').textContent = 'เลือกรูปโลโก้แล้ว'; $('logoPreview').style.backgroundImage = `url("${logo.dataUri}")`; $('logoPreview').classList.add('has-logo'); } });
+$('logoPreview').addEventListener('click', openLogoViewer);
+$('closeLogoViewer').addEventListener('click', closeLogoViewer);
+$('logoViewer').addEventListener('click', event => { if (event.target.dataset.closeLogoViewer !== undefined) closeLogoViewer(); });
+document.addEventListener('keydown', event => { if (event.key !== 'Escape') return; if (!$('logoViewer').hidden) closeLogoViewer(); else if ($('expenseModal') && !$('expenseModal').hidden) toggleExpenseForm(false); });
+$('chooseLogo').addEventListener('click', async () => { const logo = await window.quotationApp.chooseLogo(); if (logo) { state.logoPath = logo.path; setLogoPreview(logo.dataUri); } });
+$('signaturePreview').addEventListener('click', () => openImageViewer(state.signatureDataUri));
+$('chooseSignature').addEventListener('click', async () => { const signature = await window.quotationApp.chooseSignature(); if (signature) { state.signaturePath = signature.path; setSignaturePreview(signature.dataUri); } });
 $('historyRows').addEventListener('click', async event => {
+  const toggleGroup = event.target.dataset.toggleRevisions;
+  if (toggleGroup) { document.querySelectorAll(`[data-revision-group="${toggleGroup}"]`).forEach(row => { row.hidden = !row.hidden; }); event.target.textContent = event.target.textContent.startsWith('ดู') ? 'ซ่อน Revision' : `ดู Revision (${document.querySelectorAll(`[data-revision-group="${toggleGroup}"]`).length})`; return; }
+  const deleteId = event.target.dataset.deleteDocument;
+  if (deleteId) { if (!confirm('ต้องการลบเอกสารนี้หรือไม่ ข้อมูลเอกสารและรายการสินค้าจะถูกลบ')) return; await window.quotationApp.deleteDocument(deleteId); await loadDocuments(); return; }
   const pdfPath = event.target.dataset.openPdf;
   if (pdfPath) await window.quotationApp.openPdf(pdfPath);
   const id = event.target.dataset.editDocument;
@@ -84,6 +344,7 @@ $('historyRows').addEventListener('click', async event => {
     state.editingId = document.id;
     $('documentType').value = document.type;
     $('issueDate').value = document.issue_date;
+    $('projectName').value = document.project_name || '';
     $('companyPicker').value = document.company_id;
     $('customerName').value = document.customer_name;
     $('customerCompany').value = document.customer_company || '';
@@ -94,18 +355,71 @@ $('historyRows').addEventListener('click', async event => {
     $('issuedBy').value = document.issued_by || '';
     $('discountType').value = document.discount_type;
     $('discountValue').value = document.discount_value;
-    $('notes').value = document.notes || '';
+    $('notes').value = document.notes || ''; ensureWithholdingFields(); ensurePaymentFields(); $('paymentDate').value = document.payment_date || ''; $('paymentMethod').value = document.payment_method || ''; $('paymentStatus').value = document.payment_status || ''; $('paymentAmount').value = document.payment_amount || ''; $('invoiceReference').value = document.invoice_reference || ''; $('chequeNumber').value = document.cheque_number || ''; $('chequeBank').value = document.cheque_bank || ''; $('chequeDate').value = document.cheque_date || ''; state.attachmentPath = document.attachment_path || ''; state.attachmentName = document.attachment_name || ''; $('attachmentName').textContent = state.attachmentName || 'ยังไม่ได้แนบไฟล์';
     state.lines = document.lines.map(line => ({ category: line.category, description: line.description, quantity: line.quantity, unitPrice: line.unit_price }));
     $('saveDocument').textContent = `บันทึก Revision ${Number(document.revision) + 1}`;
-    showView('document');
+    showView('document'); updateWithholdingFields(); updatePaymentFields(); updateSourceLocks();
+    loadRelatedDocuments(document.id);
     renderLines();
   }
 });
-$('saveCompany').addEventListener('click', async () => { const company = { id: state.editingCompanyId || undefined, name: $('companyName').value.trim(), sellerName: $('sellerName').value.trim(), taxId: $('taxId').value.trim(), phone: $('phone').value.trim(), email: $('email').value.trim(), address: $('address').value.trim(), logoPath: state.logoPath, customerName: $('defaultCustomerName').value.trim(), customerCompany: $('defaultCustomerCompany').value.trim(), customerEmail: $('defaultCustomerEmail').value.trim(), customerAddress: $('defaultCustomerAddress').value.trim(), customerTaxId: $('defaultCustomerTaxId').value.trim() }; try { const saved = await window.quotationApp.saveCompany(company); state.editingCompanyId = saved.id; state.companies = [...state.companies.filter(item => item.id !== saved.id), saved]; renderCompanies(); $('companyPicker').value = saved.id; fillCustomerDefaults(); $('companyStatus').textContent = 'บันทึกบริษัทและข้อมูลลูกค้าแล้ว'; } catch (error) { $('companyStatus').textContent = error.message; } });
-$('saveDocument').addEventListener('click', async () => { try { const result = await window.quotationApp.saveDocument({ id: state.editingId || undefined, companyId: $('companyPicker').value, type: $('documentType').value, issueDate: $('issueDate').value, customerName: $('customerName').value.trim(), customerCompany: $('customerCompany').value.trim(), customerEmail: $('customerEmail').value.trim(), customerTaxId: $('customerTaxId').value.trim(), customerAddress: $('customerAddress').value.trim(), validityDate: $('validityDate').value.trim(), issuedBy: $('issuedBy').value.trim(), discountType: $('discountType').value, discountValue: Number($('discountValue').value) || 0, notes: $('notes').value.trim(), lines: state.lines }); state.editingId = ''; $('saveDocument').textContent = 'บันทึกและสร้าง PDF'; $('documentStatus').textContent = `บันทึกแล้ว ${result.document.number} Rev.${result.document.revision} และสร้าง PDF แล้ว`; await loadDocuments(); } catch (error) { $('documentStatus').textContent = error.message; } });
-$('refreshHistory').addEventListener('click', loadDocuments);
+$('documentView').addEventListener('click', event => { const pdfPath = event.target.dataset.relatedPdf; const attachmentPath = event.target.dataset.relatedAttachment; if (pdfPath) window.quotationApp.openPdf(pdfPath); if (attachmentPath) window.quotationApp.openAttachment(attachmentPath); });
+$('saveCompany').addEventListener('click', async () => { const company = { id: state.editingCompanyId || undefined, name: $('companyName').value.trim(), sellerName: $('sellerName').value.trim(), taxId: $('taxId').value.trim(), phone: $('phone').value.trim(), email: $('email').value.trim(), address: $('address').value.trim(), taxAddress: $('taxAddress').value.trim(), bankName: $('bankName').value.trim(), bankBranch: $('bankBranch').value.trim(), bankAccountName: $('bankAccountName').value.trim(), bankAccountNumber: $('bankAccountNumber').value.trim(), logoPath: state.logoPath, signaturePath: state.signaturePath, customerName: $('defaultCustomerName').value.trim(), customerCompany: $('defaultCustomerCompany').value.trim(), customerEmail: $('defaultCustomerEmail').value.trim(), customerAddress: $('defaultCustomerAddress').value.trim(), customerTaxId: $('defaultCustomerTaxId').value.trim() }; try { const saved = await window.quotationApp.saveCompany(company); state.companies = [...state.companies.filter(item => item.id !== saved.id), saved]; renderCompanies(); $('companyPicker').value = saved.id; fillCustomerDefaults(); clearCompanyForm(); $('companyStatus').textContent = ''; showToast('บันทึกบริษัทเรียบร้อยแล้ว'); } catch (error) { $('companyStatus').textContent = error.message; } });
+$('saveDocument').addEventListener('click', async () => {
+  if (isSavingDocument) return;
+  isSavingDocument = true;
+  $('saveDocument').disabled = true;
+  try {
+    await sourceSelectionPromise;
+    if (!$('issueDate').value) throw new Error('กรุณาเลือก Issued Date ก่อนบันทึก');
+    const selectedSourceId = $('sourceDocumentPicker')?.value || '';
+    if (selectedSourceId && selectedSourceId !== state.sourceDocumentId) {
+      sourceSelectionPromise = fillFromSource(selectedSourceId);
+      await sourceSelectionPromise;
+    }
+    const input = { id: state.editingId || undefined, companyId: $('companyPicker').value, type: $('documentType').value, issueDate: $('issueDate').value, projectName: $('projectName').value.trim(), customerName: $('customerName').value.trim(), customerCompany: $('customerCompany').value.trim(), customerEmail: $('customerEmail').value.trim(), customerTaxId: $('customerTaxId').value.trim(), customerAddress: $('customerAddress').value.trim(), validityDate: $('validityDate').value.trim(), issuedBy: $('issuedBy').value.trim(), discountType: $('discountType').value, discountValue: Number($('discountValue').value) || 0, notes: $('notes').value.trim(), paymentDate: $('paymentDate')?.value || '', paymentMethod: $('paymentMethod')?.value || '', paymentStatus: $('paymentStatus')?.value || '', paymentAmount: Number($('paymentAmount')?.value) || 0, invoiceReference: $('invoiceReference')?.value || '', chequeNumber: $('chequeNumber')?.value || '', chequeBank: $('chequeBank')?.value || '', chequeDate: $('chequeDate')?.value || '', lines: state.lines };
+    if (!state.editingId && sourceTypeFor(input.type) && !state.sourceDocumentId) throw new Error('กรุณาเลือกเอกสารต้นทางก่อนบันทึก');
+    if (input.type === 'receipt') { if (!input.paymentDate || !input.paymentMethod || !input.paymentStatus || !input.invoiceReference) throw new Error('กรุณากรอกข้อมูลการรับเงินให้ครบ'); if (input.paymentStatus !== 'unpaid' && input.paymentAmount <= 0) throw new Error('กรุณากรอกยอดรับเงินจริง'); if (input.paymentStatus === 'paid' && input.paymentAmount > calculatePreview().payable) throw new Error('ยอดรับเงินจริงเกินยอดที่ต้องชำระ'); if (input.paymentMethod === 'cheque' && (!input.chequeNumber || !input.chequeBank || !input.chequeDate)) throw new Error('กรุณากรอกข้อมูลเช็คให้ครบ'); }
+    let result;
+    if (input.type === 'withholding_certificate' && state.sourceDocumentId && !state.editingId) {
+      if (!state.attachmentPath) throw new Error('กรุณาแนบไฟล์ 50 ทวิจากลูกค้า');
+      result = await window.quotationApp.createAttachmentFrom({ sourceId: state.sourceDocumentId, filePath: state.attachmentPath, fileName: state.attachmentName });
+    } else {
+      result = state.sourceDocumentId && !state.editingId ? await window.quotationApp.createDocumentFrom({ sourceId: state.sourceDocumentId, type: input.type, overrides: input }) : await window.quotationApp.saveDocument(input);
+    }
+    clearDocumentForm();
+    await loadSourceDocuments();
+    $('documentStatus').textContent = input.type === 'withholding_certificate' ? `เก็บไฟล์ 50 ทวิแล้ว ${result.document.attachment_name}` : `บันทึกแล้ว ${result.document.number} Rev.${result.document.revision} และสร้าง PDF แล้ว`;
+    await loadCustomerCompanies();
+    $('historyCompanyPicker').value = result.document.customer_company || '';
+    await loadDocuments();
+    await loadMonitoring();
+  } catch (error) {
+    $('documentStatus').textContent = error.message;
+  } finally {
+    isSavingDocument = false;
+    $('saveDocument').disabled = false;
+  }
+});
+ $('refreshHistory')?.addEventListener('click', async () => { await loadCustomerCompanies(); await loadDocuments(); });
 $('historyCompanyPicker').addEventListener('change', loadDocuments);
 $('historyTypePicker').addEventListener('change', loadDocuments);
+$('historyNumberFilter').addEventListener('input', loadDocuments);
 $('historyCustomerFilter').addEventListener('input', loadDocuments);
-$('issueDate').value = new Date().toLocaleDateString('en-CA');
-renderLines(); loadCompanies(); loadDocuments();
+$('refreshMonitoring')?.addEventListener('click', loadMonitoring);
+function toggleExpenseForm(visible, expense = null) { ensureExpenseModal(); if (!$('expenseModal')) return; if (!visible) { $('expenseModal').hidden = true; clearExpenseForm(); return; } const selectedProject = $('reportProjectPicker').value; $('expenseProjectPicker').innerHTML = state.projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join('') || '<option value="">ยังไม่มี Project ให้เลือก</option>'; $('expenseProjectPicker').value = expense?.project_id || (state.projects.some(project => project.id === selectedProject) ? selectedProject : ''); editingExpenseId = expense?.id || ''; $('expenseModalTitle').textContent = expense ? 'แก้ไขรายจ่าย' : 'เพิ่มรายจ่าย'; $('expenseDate').value = expense?.expense_date || new Date().toISOString().slice(0, 10); $('expenseCategory').value = expense?.category || 'labor'; $('expenseDescription').value = expense?.description || ''; $('expenseVendor').value = expense?.vendor_name || ''; $('expenseAmount').value = expense?.amount || ''; $('expenseNotes').value = expense?.notes || ''; $('expenseModal').hidden = false; $('expenseProjectPicker').focus(); }
+$('reportCompanyPicker').addEventListener('change', loadReports);
+$('reportYear').addEventListener('change', loadReports);
+$('reportProjectPicker').addEventListener('change', loadReports);
+document.addEventListener('click', event => { if (event.target.closest('#addExpense')) { event.preventDefault(); toggleExpenseForm(true); } });
+$('cancelExpense')?.addEventListener('click', () => toggleExpenseForm(false));
+$('saveExpense')?.addEventListener('click', saveExpenseFromForm);
+$('expenseRows').addEventListener('click', event => { const expense = window.currentReportExpenses?.find(item => item.id === event.target.dataset.editExpense); if (expense) toggleExpenseForm(true, expense); });
+applyTheme(localStorage.getItem(themeStorageKey) || 'dark');
+$('themeToggle').addEventListener('click', toggleTheme);
+$('documentView').querySelector('.vat-note').textContent = 'ไม่ได้จดทะเบียน VAT';
+$('issueDate').value = '';
+ensureProjectField(); ensureBankFields(); ensureDocumentTypeOptions(); ensureSourceField(); ensureWithholdingFields(); ensurePaymentFields(); updateWithholdingFields(); updatePaymentFields();
+$('paymentMethod').addEventListener('change', updatePaymentFields);
+if ($('sourceDocumentPicker')) $('sourceDocumentPicker').addEventListener('change', event => { sourceSelectionPromise = fillFromSource(event.target.value); });
+renderLines(); $('reportYear').value = new Date().getFullYear(); loadCompanies(); loadCustomerCompanies(); loadDocuments(); loadMonitoring();
