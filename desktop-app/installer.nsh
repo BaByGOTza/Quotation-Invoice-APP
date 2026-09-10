@@ -5,8 +5,15 @@
 Var DatabasePage
 Var DatabasePath
 Var DatabaseBrowseButton
+Var DatabaseDefaultPath
 
 Function DatabasePageCreate
+  StrCpy $DatabaseDefaultPath "$APPDATA\quotation-invoice-desktop"
+  IfFileExists "$APPDATA\quotation-invoice-desktop\database-location.txt" 0 +4
+    FileOpen $0 "$APPDATA\quotation-invoice-desktop\database-location.txt" r
+    FileRead $0 $DatabaseDefaultPath
+    FileClose $0
+    StrCpy $DatabaseDefaultPath $DatabaseDefaultPath -2
   nsDialogs::Create 1018
   Pop $DatabasePage
   ${If} $DatabasePage == error
@@ -17,7 +24,7 @@ Function DatabasePageCreate
   Pop $0
   ${NSD_CreateLabel} 0 24u 100% 28u "เลือกโฟลเดอร์ที่ต้องการเก็บข้อมูล database โปรแกรมจะสร้างไฟล์ quotation-invoice.db ในโฟลเดอร์นี้"
   Pop $0
-  ${NSD_CreateText} 0 62u 74% 13u "$APPDATA\quotation-invoice-desktop"
+  ${NSD_CreateText} 0 62u 74% 13u "$DatabaseDefaultPath"
   Pop $DatabasePath
   ${NSD_CreateBrowseButton} 76% 62u 24% 13u "เลือกโฟลเดอร์..."
   Pop $DatabaseBrowseButton

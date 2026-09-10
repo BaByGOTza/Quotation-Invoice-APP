@@ -15,4 +15,14 @@ function getDatabaseDirectory(userDataDirectory) {
   }
 }
 
-module.exports = { CONFIG_FILE_NAME, getDatabaseDirectory };
+function getDatabaseLocationConfigPath(userDataDirectory) {
+    return path.join(userDataDirectory, CONFIG_FILE_NAME);
+  }
+
+function setDatabaseDirectory(userDataDirectory, databaseDirectory) {
+    fs.mkdirSync(userDataDirectory, { recursive: true });
+    fs.mkdirSync(databaseDirectory, { recursive: true });
+    fs.writeFileSync(getDatabaseLocationConfigPath(userDataDirectory), `${databaseDirectory}\n`, 'utf8');
+  }
+
+module.exports = { CONFIG_FILE_NAME, getDatabaseDirectory, getDatabaseLocationConfigPath, setDatabaseDirectory };

@@ -1,14 +1,51 @@
 const path = require('node:path');
 const fs = require('node:fs');
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const Database = require('better-sqlite3');
+const { app, BrowserWindow, ipcMain, shell, dialog, safeStorage } = require('electron');
 const { AppDatabase } = require('./core/database');
-const { getDatabaseDirectory } = require('./core/database-location');
+const { getDatabaseDirectory, getDatabaseLocationConfigPath, setDatabaseDirectory } = require('./core/database-location');
 const { saveDocument, createDocumentFromSource, createAttachmentFromSource } = require('./core/documents');
 const { renderDocumentPdf } = require('./core/pdf');
+const { buildGmailMessage, summarizeGmailSendResult, sendMailWithTimeout } = require('./core/email');
 const { BackupManager } = require('./core/backup');
 
 let database;
 let backupManager;
+const nodemailer = require('nodemailer');
+
+function getEmailConfigPath() {
+  return path.join(app.getPath('userData'), 'gmail-config.json');
+}
+
+function readGmailConfig() {
+  const configPath = getEmailConfigPath();
+  if (!fs.existsSync(configPath)) return { sender: '', displayName: '', configured: false };
+  try {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    return { sender: config.sender || '', displayName: config.displayName || '', configured: Boolean(config.sender && config.password) };
+  } catch {
+    return { sender: '', displayName: '', configured: false };
+  }
+}
+
+function saveGmailConfig({ sender, displayName, appPassword }) {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ยังไม่พร้อมเข้ารหัสข้อมูล Gmail');
+  if (!String(sender || '').trim() || !String(appPassword || '').trim()) throw new Error('กรุณากรอก Gmail และ App Password');
+  const config = {
+    sender: String(sender).trim(),
+    displayName: String(displayName || '').trim(),
+    password: safeStorage.encryptString(String(appPassword).replace(/\s/g, ''))
+  };
+  fs.writeFileSync(getEmailConfigPath(), JSON.stringify(config), { mode: 0o600 });
+  return { sender: config.sender, displayName: config.displayName, configured: true };
+}
+
+function getStoredGmailCredentials() {
+  const configPath = getEmailConfigPath();
+  if (!fs.existsSync(configPath) || !safeStorage.isEncryptionAvailable()) throw new Error('ยังไม่ได้ตั้งค่า Gmail');
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  return { ...config, appPassword: safeStorage.decryptString(Buffer.from(config.password.data)) };
+}
 
 function copyDefaultLogo() {
   const source = path.join(__dirname, '..', 'assets', 'customtech-logo.jpg');
@@ -31,6 +68,26 @@ function getDriveRoot() {
   return process.env.QUOTATION_DRIVE_ROOT || 'G:\\My Drive\\Quotation-Invoice-System';
 }
 
+function copyDatabaseFiles(sourcePath, destinationPath) {
+  database.db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(sourcePath, destinationPath);
+  for (const suffix of ['-wal', '-shm']) {
+    const sourceSidecar = `${sourcePath}${suffix}`;
+    const destinationSidecar = `${destinationPath}${suffix}`;
+    if (fs.existsSync(sourceSidecar)) fs.copyFileSync(sourceSidecar, destinationSidecar);
+  }
+}
+
+function getDatabaseStats(databasePath) {
+  const file = fs.existsSync(databasePath) ? fs.statSync(databasePath) : null;
+  if (!file) return { exists: false, size: 0, modifiedAt: '', companies: 0, documents: 0 };
+  const inspect = new Database(databasePath, { readonly: true });
+  const companies = inspect.prepare("SELECT COUNT(*) AS count FROM companies WHERE active = 1").get().count;
+  const documents = inspect.prepare('SELECT COUNT(*) AS count FROM documents').get().count;
+  inspect.close();
+  return { exists: true, size: file.size, modifiedAt: file.mtime.toISOString(), companies, documents };
+}
+
 function createWindow() {
   const window = new BrowserWindow({
     width: 1200,
@@ -40,6 +97,8 @@ function createWindow() {
   window.maximize();
   window.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
+
+app.setName('quotation-invoice-desktop');
 
 app.whenReady().then(() => {
   const userDataDirectory = app.getPath('userData');
@@ -68,16 +127,41 @@ app.whenReady().then(() => {
     return { path: destination, dataUri: readLogoDataUri(destination) };
   });
   ipcMain.handle('companies:readLogo', (_event, logoPath) => readLogoDataUri(logoPath));
+  ipcMain.handle('database:info', () => {
+    const directory = getDatabaseDirectory(userDataDirectory);
+    const databasePath = path.join(directory, 'quotation-invoice.db');
+    return {
+      directory,
+      databasePath,
+      ...getDatabaseStats(databasePath),
+      configPath: getDatabaseLocationConfigPath(userDataDirectory)
+    };
+  });
+  ipcMain.handle('database:chooseLocation', async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const directory = result.filePaths[0];
+    const databasePath = path.join(directory, 'quotation-invoice.db');
+    const currentDatabasePath = database.filePath;
+    const copiedCurrentDatabase = !fs.existsSync(databasePath) && path.resolve(databasePath) !== path.resolve(currentDatabasePath);
+    if (copiedCurrentDatabase) copyDatabaseFiles(currentDatabasePath, databasePath);
+    setDatabaseDirectory(userDataDirectory, directory);
+    return { directory, databasePath, ...getDatabaseStats(databasePath), copiedCurrentDatabase, requiresRestart: true };
+  });
+  ipcMain.handle('database:openLocation', async (_event, directory) => shell.openPath(directory));
+  ipcMain.handle('app:restart', () => { app.relaunch(); app.exit(0); });
   ipcMain.handle('companies:deactivate', (_event, id) => database.deactivateCompany(id));
   ipcMain.handle('projects:list', (_event, { companyId, filters } = {}) => database.listProjects(companyId, filters || {}));
   ipcMain.handle('projects:save', (_event, project) => database.createProject(project));
   ipcMain.handle('projects:archive', (_event, id) => database.archiveProject(id));
-  ipcMain.handle('projects:documents', (_event, id) => database.listProjectDocuments(id));
+  ipcMain.handle('projects:documents', (_event, { id, context } = {}) => database.listProjectDocuments(id, context || {}));
   ipcMain.handle('expenses:save', (_event, expense) => database.createExpense(expense));
   ipcMain.handle('expenses:list', (_event, filters) => database.listExpenses(filters || {}));
   ipcMain.handle('reports:projectFinancial', (_event, filters) => database.getProjectFinancialReport(filters || {}));
   ipcMain.handle('reports:withholding', (_event, filters) => database.getWithholdingReport(filters || {}));
   ipcMain.handle('customers:list', (_event, companyId) => database.listCustomers(companyId));
+  ipcMain.handle('customers:delete', (_event, id) => database.deactivateCustomer(id));
+  ipcMain.handle('customer-companies:details', (_event, company) => database.findCustomerCompany(company));
   ipcMain.handle('customers:save', (_event, { companyId, customer }) => database.upsertCustomer(companyId, customer));
   ipcMain.handle('customer-companies:list', () => database.listCustomerCompanies());
   ipcMain.handle('documents:list', (_event, filters) => database.listDocuments(filters));
@@ -115,6 +199,39 @@ app.whenReady().then(() => {
   ipcMain.handle('documents:delete', (_event, id) => database.deleteDocument(id));
   ipcMain.handle('documents:openPdf', (_event, pdfPath) => shell.openPath(pdfPath));
   ipcMain.handle('documents:openAttachment', (_event, attachmentPath) => shell.openPath(attachmentPath));
+  ipcMain.handle('email:getGmailSettings', () => readGmailConfig());
+  ipcMain.handle('email:saveGmailSettings', (_event, settings) => saveGmailConfig(settings));
+  ipcMain.handle('email:sendGmail', async (_event, { documentIds, recipient, subject, body } = {}) => {
+    try {
+      const credentials = getStoredGmailCredentials();
+      const documents = [...new Set(documentIds || [])].map(id => database.findDocument(id)).filter(Boolean);
+      const attachments = documents.filter(document => document.pdf_path).map(document => ({ path: document.pdf_path, name: path.basename(document.pdf_path) }));
+      const company = documents[0] ? database.findCompany(documents[0].company_id) : null;
+      const logoPath = company?.logo_path && fs.existsSync(company.logo_path) ? company.logo_path : copyDefaultLogo();
+      const message = buildGmailMessage({ sender: credentials.sender, recipient, subject, body, attachments, logoPath });
+      const transport = nodemailer.createTransport({
+        service: 'gmail',
+        auth: { user: credentials.sender, pass: credentials.appPassword },
+        connectionTimeout: 15000,
+        greetingTimeout: 15000,
+        socketTimeout: 30000
+      });
+      const sendResult = await sendMailWithTimeout(
+        () => transport.sendMail({ ...message, from: credentials.displayName ? `"${credentials.displayName}" <${message.from}>` : message.from }),
+        45000
+      );
+      const delivery = summarizeGmailSendResult(sendResult, recipient);
+      return { sent: true, status: 'submitted', attachmentCount: attachments.length, ...delivery };
+    } catch (error) {
+      if (/535|BadCredentials|Invalid login|Username and Password not accepted/i.test(String(error.message || ''))) {
+        throw new Error('Gmail ปฏิเสธการเข้าสู่ระบบ กรุณาตรวจว่า Gmail ตรงกับบัญชีผู้ส่ง และใช้ Google App Password 16 ตัวแทนรหัสผ่านปกติ');
+      }
+      if (/ไม่ยืนยันผู้รับ/.test(String(error.message || ''))) throw error;
+      if (/กรุณาระบุอีเมลผู้รับ|ไม่พบไฟล์แนบ|พบไฟล์แนบซ้ำ|กรุณาตั้งค่า Gmail ผู้ส่ง/.test(String(error.message || ''))) throw error;
+      if (/หมดเวลาเชื่อมต่อ Gmail/.test(String(error.message || ''))) throw error;
+      throw new Error('ส่งอีเมลผ่าน Gmail ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตและการตั้งค่า Gmail');
+    }
+  });
   ipcMain.handle('companies:save', (_event, company) => database.upsertCompany({ ...company, logoPath: company.logoPath || copyDefaultLogo() }));
   ipcMain.handle('documents:save', async (_event, input) => {
     const document = saveDocument(database, input);

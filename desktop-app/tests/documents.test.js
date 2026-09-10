@@ -122,10 +122,11 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   require('node:fs').writeFileSync(signaturePath, Buffer.from('signature-image'));
   const html = buildDocumentHtml({
     type: 'invoice', number: 'INV-2026-0001', revision: 2, issue_date: '2026-09-06',
-    customer_name: '<Customer>', project_name: 'Office Renovation', subtotal: 1000, goods_total: 400, labor_total: 600,
+    customer_name: '<Customer>', customer_email: 'customer@example.com', customer_company: 'Customer & Co', customer_address: 'Customer <Address>', customer_tax_id: '0105551234567',
+    project_name: 'Office Renovation', subtotal: 1000, goods_total: 400, labor_total: 600,
     discount: 100, vat: 0, withholding_tax: 15, payable: 885
   }, {
-    name: 'CustomTech & Co', seller_name: 'Seller', tax_id: '0105551234567', address: 'Bangkok', tax_address: 'Bangkok Tax Address', signature_path: signaturePath, phone: '', email: '', bank_name: 'Kasikornbank', bank_account_name: 'Seller Co.', bank_account_number: '123-4-56789-0', bank_branch: 'Rayong'
+    name: 'CustomTech & Co', seller_name: 'Seller', tax_id: '0105551234567', address: 'Bangkok', tax_address: 'Bangkok Tax Address', signature_path: signaturePath, phone: '0632395328', email: 'customtechsolutions.co@gmail.com', bank_name: 'Kasikornbank', bank_account_name: 'Seller Co.', bank_account_number: '123-4-56789-0', bank_branch: 'Rayong'
   }, [{ category: 'goods', description: '<Steel>', quantity: 2, unit_price: 200, line_total: 400 }]);
 
   assert.match(html, /Invoice No/);
@@ -133,6 +134,14 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   assert.match(html, /1,000\.00/);
   assert.match(html, /&lt;Customer&gt;/);
   assert.match(html, /&lt;Steel&gt;/);
+  assert.match(html, /Seller: Seller/);
+  assert.match(html, /Address: Bangkok Tax Address/);
+  assert.match(html, /Tel: 0632395328/);
+  assert.match(html, /E-mail: customtechsolutions\.co@gmail\.com/);
+  assert.match(html, /Contact: &lt;Customer&gt;/);
+  assert.match(html, /E-mail: customer@example\.com/);
+  assert.match(html, /Company: Customer &amp; Co/);
+  assert.match(html, /Address: Customer &lt;Address&gt;/);
   assert.match(html, /Project:<\/strong>\s*Office Renovation/);
   assert.match(html, /เลขประจำตัวผู้เสียภาษี: 0105551234567/);
   assert.match(html, /รวมเงินค่าสินค้า\/อุปกรณ์/);
@@ -234,6 +243,43 @@ test('migrates bank details onto an existing companies table', () => {
   const database = new AppDatabase(directory);
   const company = database.upsertCompany({ name: 'Legacy Seller', sellerName: 'Owner', bankName: 'SCB' });
   assert.equal(company.bank_name, 'SCB');
+  database.close();
+});
+
+test('creates companies with active status and reactivates a saved company', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-company-active-')));
+  const company = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+
+  assert.equal(database.db.prepare('SELECT active FROM companies WHERE id = ?').get(company.id).active, 1);
+  assert.equal(database.deactivateCompany(company.id), true);
+  assert.deepEqual(database.listCompanies(), []);
+
+  const saved = database.upsertCompany({ id: company.id, name: 'Seller', sellerName: 'Owner Updated' });
+  assert.equal(saved.active, 1);
+  assert.equal(database.listCompanies()[0].seller_name, 'Owner Updated');
+  database.close();
+});
+
+test('lists customer companies saved before their first document', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-customer-company-list-')));
+  const seller = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+
+  database.upsertCustomer(seller.id, { name: 'Customer One', company: 'Customer Co', email: 'customer@example.com' });
+
+  assert.deepEqual(database.listCustomerCompanies(), ['Customer Co']);
+  database.close();
+});
+
+test('updates an existing customer from the customer modal', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-customer-update-')));
+  const seller = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+  const customer = database.upsertCustomer(seller.id, { name: 'DON', company: 'Customer Co', email: 'TEST' });
+
+  const updated = database.upsertCustomer(seller.id, { id: customer.id, name: 'DON Updated', company: 'Customer Co', email: 'UPDATED' });
+
+  assert.equal(updated.id, customer.id);
+  assert.equal(updated.name, 'DON Updated');
+  assert.equal(updated.email, 'UPDATED');
   database.close();
 });
 

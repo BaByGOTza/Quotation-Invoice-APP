@@ -83,7 +83,7 @@ tbody tr:nth-child(even) { background: #f4f8f9; }
 </style></head><body><main class="page">
   <header class="header">
     <section>${logo ? `<img class="logo" src="${logo}" alt="Company logo">` : ''}<div class="company-name">${escapeHtml(company.name)}</div>
-      <div class="company-meta">${escapeHtml(company.seller_name)}<br>${escapeHtml(company.tax_address || company.address)}<br>เลขประจำตัวผู้เสียภาษี: ${escapeHtml(company.tax_id)}<br>${escapeHtml(company.phone)} ${escapeHtml(company.email)}</div>
+      <div class="company-meta">Seller: ${escapeHtml(company.seller_name)}<br>Address: ${escapeHtml(company.tax_address || company.address)}<br>เลขประจำตัวผู้เสียภาษี: ${escapeHtml(company.tax_id)}<br>Tel: ${escapeHtml(company.phone)}<br>E-mail: ${escapeHtml(company.email)}</div>
     </section>
     <section><div class="document-title">${label}</div><div class="document-meta">
       <div><strong>${label} No:</strong> ${escapeHtml(document.number)}</div>
@@ -93,7 +93,7 @@ tbody tr:nth-child(even) { background: #f4f8f9; }
       <div><strong>Revision:</strong> ${Number(document.revision || 0)}</div>
     </div></section>
   </header>
-  <section class="customer"><div class="customer-title">${document.type === 'receipt' ? 'ผู้จ่ายเงิน:' : 'TO:'}</div>${escapeHtml(document.customer_name)}<br>${escapeHtml(document.customer_email)}<br>${escapeHtml(document.customer_company)}<br>${escapeHtml(document.customer_address)}<br>Tax ID: ${escapeHtml(document.customer_tax_id)}</section>
+  <section class="customer"><div class="customer-title">${document.type === 'receipt' ? 'ผู้จ่ายเงิน:' : 'TO:'}</div>Contact: ${escapeHtml(document.customer_name)}<br>E-mail: ${escapeHtml(document.customer_email)}<br>Company: ${escapeHtml(document.customer_company)}<br>Address: ${escapeHtml(document.customer_address)}<br>Tax ID: ${escapeHtml(document.customer_tax_id)}</section>
   <div class="non-vat-note">ไม่ได้จดทะเบียนภาษีมูลค่าเพิ่ม</div>
   ${document.type === 'receipt' ? `<section class="document-info payment-info"><div><strong>อ้างอิง Invoice:</strong> ${escapeHtml(document.invoice_reference)}</div><div><strong>วันที่รับเงินจริง:</strong> ${escapeHtml(document.payment_date)}</div><div><strong>วิธีการชำระเงิน:</strong> ${escapeHtml({ cash: 'เงินสด', transfer: 'โอนเงิน', cheque: 'เช็ค' }[document.payment_method] || document.payment_method)}</div><div><strong>สถานะการชำระ:</strong> ${escapeHtml(paymentStatusLabels[document.payment_status] || document.payment_status)}</div><div><strong>ยอดรับครั้งนี้:</strong> ${money(document.payment_amount)}</div>${document.payment_method === 'cheque' ? `<div><strong>เลขที่เช็ค:</strong> ${escapeHtml(document.cheque_number)}</div><div><strong>ธนาคาร:</strong> ${escapeHtml(document.cheque_bank)}</div><div><strong>วันที่เช็ค:</strong> ${escapeHtml(document.cheque_date)}</div>` : ''}</section>` : ''}
   ${document.type === 'withholding_certificate' ? `<section class="document-info"><div><strong>Payment Date:</strong> ${escapeHtml(document.payment_date)}</div><div><strong>Income Type:</strong> ${escapeHtml(document.income_type)}</div><div><strong>Tax Form:</strong> ${escapeHtml(document.tax_form_type)}</div><div><strong>Withholding Rate:</strong> ${money(document.withholding_rate)}%</div></section>` : ''}

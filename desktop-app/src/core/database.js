@@ -31,6 +31,7 @@ class AppDatabase {
         customer_email TEXT NOT NULL DEFAULT '',
         customer_address TEXT NOT NULL DEFAULT '',
         customer_tax_id TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS projects (
@@ -145,7 +146,8 @@ class AppDatabase {
       ['bank_name', "TEXT NOT NULL DEFAULT ''"],
       ['bank_account_name', "TEXT NOT NULL DEFAULT ''"],
       ['bank_account_number', "TEXT NOT NULL DEFAULT ''"],
-      ['bank_branch', "TEXT NOT NULL DEFAULT ''"]
+      ['bank_branch', "TEXT NOT NULL DEFAULT ''"],
+      ['active', 'INTEGER NOT NULL DEFAULT 1']
     ]) {
       if (!companyColumns.some(existing => existing.name === column[0])) this.db.exec(`ALTER TABLE companies ADD COLUMN ${column[0]} ${column[1]}`);
     }
@@ -213,6 +215,8 @@ class AppDatabase {
       ORDER BY projects.updated_at DESC`).all(parameters);
   }
   listCustomers(companyId) { return this.db.prepare('SELECT * FROM customers WHERE company_id = ? AND active = 1 ORDER BY company, name').all(companyId); }
+  findCustomer(id) { return this.db.prepare('SELECT * FROM customers WHERE id = ?').get(id); }
+    deactivateCustomer(id) { return this.db.prepare('UPDATE customers SET active = 0, updated_at = ? WHERE id = ? AND active = 1').run(new Date().toISOString(), id).changes > 0; }
   createExpense(input) {
     if (!input.companyId || !input.projectId || !input.expenseDate || !input.category || !String(input.description || '').trim() || !(Number(input.amount) > 0)) throw new Error('Company, Project, date, category, description, and a positive amount are required.');
     const company = this.findCompany(input.companyId);
@@ -246,7 +250,19 @@ class AppDatabase {
     const certificates = this.listDocuments({ companyId: filters.companyId, type: 'withholding_certificate' });
     return aggregateWithholding(certificates, Number(filters.year) || new Date().getFullYear());
   }
-  listCustomerCompanies() { return this.db.prepare("SELECT DISTINCT customer_company FROM documents WHERE TRIM(customer_company) <> '' ORDER BY customer_company").all().map(row => row.customer_company); }
+  listCustomerCompanies() {
+    return this.db.prepare(`SELECT company FROM customers WHERE active = 1 AND TRIM(company) <> ''
+      UNION
+      SELECT customer_company AS company FROM documents WHERE TRIM(customer_company) <> ''
+      ORDER BY company`).all().map(row => row.company);
+  }
+  findCustomerCompany(company) {
+    return this.db.prepare(`SELECT company, tax_id, address, name, email
+      FROM customers
+      WHERE active = 1 AND LOWER(TRIM(company)) = LOWER(TRIM(?))
+      ORDER BY updated_at DESC, name
+      LIMIT 1`).get(company);
+  }
   upsertCustomer(companyId, customer) {
     const existing = customer.id ? this.findCustomer(customer.id) : this.db.prepare('SELECT * FROM customers WHERE company_id = ? AND name = ? AND company = ?').get(companyId, customer.name, customer.company || '');
     const id = customer.id || (existing && existing.id) || crypto.randomUUID();
@@ -293,6 +309,33 @@ class AppDatabase {
       FROM documents JOIN companies ON companies.id = documents.company_id ${where} ORDER BY documents.issue_date DESC, documents.updated_at DESC`).all(parameters);
   }
   findDocument(id) { return this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id); }
+  listProjectDocuments(projectId, context = {}) {
+    const parameters = {
+      projectId: projectId || '',
+      companyId: context.companyId || '',
+      customerCompany: context.customerCompany || '',
+      customerName: context.customerName || '',
+      projectName: context.projectName || ''
+    };
+    const conditions = ["documents.pdf_path <> ''"];
+    if (projectId) {
+      conditions.push(`(documents.project_id = @projectId OR (
+        documents.project_id IS NULL AND documents.company_id = @companyId
+        AND LOWER(TRIM(documents.customer_company)) = LOWER(TRIM(@customerCompany))
+        AND LOWER(TRIM(documents.customer_name)) = LOWER(TRIM(@customerName))
+        AND LOWER(TRIM(documents.project_name)) = LOWER(TRIM(@projectName))
+      ))`);
+    } else if (context.companyId && context.projectName) {
+      conditions.push(`documents.company_id = @companyId
+        AND LOWER(TRIM(documents.customer_company)) = LOWER(TRIM(@customerCompany))
+        AND LOWER(TRIM(documents.customer_name)) = LOWER(TRIM(@customerName))
+        AND LOWER(TRIM(documents.project_name)) = LOWER(TRIM(@projectName))`);
+    } else {
+      return [];
+    }
+    return this.db.prepare(`SELECT documents.* FROM documents WHERE ${conditions.join(' AND ')}
+      ORDER BY documents.issue_date DESC, documents.type, documents.revision DESC`).all(parameters);
+  }
   /*
       (SELECT source.number FROM documents source JOIN document_links link ON link.source_document_id = source.id WHERE link.target_document_id = documents.id AND source.type = 'quotation' LIMIT 1) AS quotation_number,
       (SELECT source.id FROM documents source JOIN document_links link ON link.source_document_id = source.id WHERE link.target_document_id = documents.id AND source.type = 'quotation' LIMIT 1) AS quotation_id,
@@ -359,7 +402,7 @@ class AppDatabase {
     const createdAt = (existing && existing.created_at) || new Date().toISOString();
     this.db.prepare(`INSERT INTO companies (id,name,seller_name,tax_id,address,tax_address,phone,email,bank_name,bank_account_name,bank_account_number,bank_branch,logo_path,signature_path,customer_name,customer_company,customer_email,customer_address,customer_tax_id,created_at)
       VALUES (@id,@name,@seller_name,@tax_id,@address,@tax_address,@phone,@email,@bank_name,@bank_account_name,@bank_account_number,@bank_branch,@logo_path,@signature_path,@customer_name,@customer_company,@customer_email,@customer_address,@customer_tax_id,@created_at)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name,seller_name=excluded.seller_name,tax_id=excluded.tax_id,address=excluded.address,tax_address=excluded.tax_address,phone=excluded.phone,email=excluded.email,bank_name=excluded.bank_name,bank_account_name=excluded.bank_account_name,bank_account_number=excluded.bank_account_number,bank_branch=excluded.bank_branch,logo_path=excluded.logo_path,signature_path=excluded.signature_path,customer_name=excluded.customer_name,customer_company=excluded.customer_company,customer_email=excluded.customer_email,customer_address=excluded.customer_address,customer_tax_id=excluded.customer_tax_id`).run({
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,seller_name=excluded.seller_name,tax_id=excluded.tax_id,address=excluded.address,tax_address=excluded.tax_address,phone=excluded.phone,email=excluded.email,bank_name=excluded.bank_name,bank_account_name=excluded.bank_account_name,bank_account_number=excluded.bank_account_number,bank_branch=excluded.bank_branch,logo_path=excluded.logo_path,signature_path=excluded.signature_path,customer_name=excluded.customer_name,customer_company=excluded.customer_company,customer_email=excluded.customer_email,customer_address=excluded.customer_address,customer_tax_id=excluded.customer_tax_id,active=1`).run({
       id, name: company.name, seller_name: company.sellerName, tax_id: company.taxId || '', address: company.address || '', tax_address: company.taxAddress || company.address || '', phone: company.phone || '', email: company.email || '', bank_name: company.bankName || '', bank_account_name: company.bankAccountName || '', bank_account_number: company.bankAccountNumber || '', bank_branch: company.bankBranch || '', logo_path: company.logoPath || '', signature_path: company.signaturePath || (existing && existing.signature_path) || '', customer_name: company.customerName || '', customer_company: company.customerCompany || '', customer_email: company.customerEmail || '', customer_address: company.customerAddress || '', customer_tax_id: company.customerTaxId || '', created_at: createdAt
     });
     return this.findCompany(id);
