@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "dev": "npm --prefix desktop-app run dev",
+    "build": "node scripts/build.js",
     "test": "node --test"
   }
 }
