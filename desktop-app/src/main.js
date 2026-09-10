@@ -8,9 +8,11 @@ const { saveDocument, createDocumentFromSource, createAttachmentFromSource } = r
 const { renderDocumentPdf } = require('./core/pdf');
 const { buildGmailMessage, summarizeGmailSendResult, sendMailWithTimeout } = require('./core/email');
 const { BackupManager } = require('./core/backup');
+const { PasswordManager } = require('./core/auth');
 
 let database;
 let backupManager;
+let passwordManager;
 const nodemailer = require('nodemailer');
 
 function getEmailConfigPath() {
@@ -22,22 +24,53 @@ function readGmailConfig() {
   if (!fs.existsSync(configPath)) return { sender: '', displayName: '', configured: false };
   try {
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    return { sender: config.sender || '', displayName: config.displayName || '', configured: Boolean(config.sender && config.password) };
+    return { sender: config.sender || '', displayName: config.displayName || '', recoveryEmail: config.recoveryEmail || '', configured: Boolean(config.sender && config.password) };
   } catch {
     return { sender: '', displayName: '', configured: false };
   }
 }
 
-function saveGmailConfig({ sender, displayName, appPassword }) {
+function saveGmailConfig({ sender, displayName, recoveryEmail, appPassword }) {
   if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ยังไม่พร้อมเข้ารหัสข้อมูล Gmail');
-  if (!String(sender || '').trim() || !String(appPassword || '').trim()) throw new Error('กรุณากรอก Gmail และ App Password');
+  const configPath = getEmailConfigPath();
+  let existingConfig = null;
+  if (fs.existsSync(configPath)) {
+    try { existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { existingConfig = null; }
+  }
+  const normalizedSender = String(sender || '').trim();
+  const normalizedAppPassword = String(appPassword || '').trim();
+  if (!normalizedSender || (!normalizedAppPassword && !existingConfig?.password)) throw new Error('กรุณากรอก Gmail และ App Password');
   const config = {
-    sender: String(sender).trim(),
+    sender: normalizedSender,
     displayName: String(displayName || '').trim(),
-    password: safeStorage.encryptString(String(appPassword).replace(/\s/g, ''))
+    recoveryEmail: String(recoveryEmail || '').trim(),
+    password: normalizedAppPassword ? safeStorage.encryptString(normalizedAppPassword.replace(/\s/g, '')) : existingConfig.password
   };
   fs.writeFileSync(getEmailConfigPath(), JSON.stringify(config), { mode: 0o600 });
-  return { sender: config.sender, displayName: config.displayName, configured: true };
+  return { sender: config.sender, displayName: config.displayName, recoveryEmail: config.recoveryEmail, configured: true };
+}
+
+async function sendRecoveryEmail(code) {
+  const config = readGmailConfig();
+  if (!config.recoveryEmail) throw new Error('ยังไม่ได้ตั้งค่าอีเมลกู้คืนรหัสผ่าน');
+  const credentials = getStoredGmailCredentials();
+  const transport = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: credentials.sender, pass: credentials.appPassword },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 30000
+  });
+  try {
+    await sendMailWithTimeout(() => transport.sendMail({
+      from: credentials.displayName ? `"${credentials.displayName}" <${credentials.sender}>` : credentials.sender,
+      to: config.recoveryEmail,
+      subject: 'Quotation & Invoice - รหัสกู้คืนรหัสผ่าน',
+      text: `รหัสกู้คืนรหัสผ่านของคุณคือ ${code}\n\nรหัสนี้ใช้ได้ภายใน 10 นาทีและใช้ได้เพียงครั้งเดียว หากคุณไม่ได้ร้องขอ ให้ละเว้นอีเมลฉบับนี้`
+    }), 15000);
+  } finally {
+    transport.close();
+  }
 }
 
 function getStoredGmailCredentials() {
@@ -102,6 +135,35 @@ app.setName('quotation-invoice-desktop');
 
 app.whenReady().then(() => {
   const userDataDirectory = app.getPath('userData');
+  passwordManager = new PasswordManager({
+    filePath: path.join(userDataDirectory, 'app-password.json'),
+    safeStorage
+  });
+  ipcMain.handle('auth:status', () => ({ configured: passwordManager.isConfigured() }));
+  ipcMain.handle('auth:setup', (_event, password) => {
+    if (passwordManager.isConfigured()) throw new Error('ตั้งรหัสผ่านแล้ว กรุณาเข้าสู่ระบบ');
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ยังไม่พร้อมเข้ารหัสข้อมูล');
+    passwordManager.setPassword(password);
+    return { configured: true };
+  });
+  ipcMain.handle('auth:unlock', (_event, password) => {
+    if (!passwordManager.verifyPassword(password)) throw new Error('รหัสผ่านไม่ถูกต้อง');
+    return { authenticated: true };
+  });
+  ipcMain.handle('auth:changePassword', (_event, { currentPassword, nextPassword } = {}) => {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ยังไม่พร้อมเข้ารหัสข้อมูล');
+    passwordManager.changePassword(currentPassword, nextPassword);
+    return { changed: true };
+  });
+  ipcMain.handle('auth:requestRecovery', async () => {
+    const code = passwordManager.createRecoveryCode();
+    await sendRecoveryEmail(code);
+    return { sent: true };
+  });
+  ipcMain.handle('auth:resetWithRecoveryCode', (_event, { code, nextPassword } = {}) => {
+    if (!passwordManager.resetWithRecoveryCode(code, nextPassword)) throw new Error('รหัสกู้คืนไม่ถูกต้องหรือหมดอายุแล้ว');
+    return { reset: true };
+  });
   database = new AppDatabase(getDatabaseDirectory(userDataDirectory));
   backupManager = new BackupManager(userDataDirectory, getDriveRoot());
   backupManager.retryPending();

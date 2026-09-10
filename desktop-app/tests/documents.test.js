@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { nextDocumentNumber, saveDocument, createDocumentFromSource, createAttachmentFromSource } = require('../src/core/documents');
+const { nextDocumentNumber, validateIssueDate, saveDocument, createDocumentFromSource, createAttachmentFromSource } = require('../src/core/documents');
 const { buildDocumentHtml } = require('../src/core/pdf');
 const { AppDatabase } = require('../src/core/database');
 const { getDatabaseDirectory } = require('../src/core/database-location');
@@ -9,6 +9,13 @@ test('starts monthly document numbering at one', () => {
   const db = { db: { prepare: () => ({ all: () => [] }) } };
   assert.equal(nextDocumentNumber(db, 'company', 'quotation', '202609'), 'QT-202609-001');
   assert.equal(nextDocumentNumber(db, 'company', 'invoice', '202609'), 'INV-202609-001');
+});
+
+test('allows the original revision date and rejects earlier or future dates', () => {
+  assert.doesNotThrow(() => validateIssueDate('2026-09-10', '2026-09-10', '2026-09-10'));
+  assert.throws(() => validateIssueDate('2026-09-09', '2026-09-10', '2026-09-10'), /ย้อนหลังจากเอกสารเดิม/);
+  assert.throws(() => validateIssueDate('2026-09-11', '2026-09-10', '2026-09-10'), /เกินวันปัจจุบัน/);
+  assert.doesNotThrow(() => validateIssueDate('2026-09-10', '2026-09-09', '2026-09-10'));
 });
 
 test('uses the configured database directory and falls back when config is absent', () => {
@@ -69,7 +76,7 @@ test('creates a new document id when saving a revision', () => {
   const company = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
   const lines = [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }];
   const original = saveDocument(database, { companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines });
-  const revision = saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines: [{ ...lines[0], unitPrice: 120 }] });
+  const revision = saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-02', customerName: 'Customer', lines: [{ ...lines[0], unitPrice: 120 }] });
 
   assert.notEqual(revision.id, original.id);
   assert.equal(revision.number, original.number);
@@ -79,11 +86,25 @@ test('creates a new document id when saving a revision', () => {
   database.close();
 });
 
+test('stores an optional operation or station on a document', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-operation-')));
+  const company = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+  const document = saveDocument(database, {
+    companyId: company.id, type: 'quotation', customerName: 'Customer', operationStation: 'OP10',
+    lines: [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }]
+  });
+
+  assert.equal(database.findDocument(document.id).operation_station, 'OP10');
+  const html = buildDocumentHtml({ ...document, operation_station: 'OP10' }, company, []);
+  assert.match(html, /Operation \/ Station:<\/strong>\s*OP10/);
+  database.close();
+});
+
 test('updates the document number when a revision moves to another month', () => {
   const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-date-revision-')));
   const company = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
   const original = saveDocument(database, { companyId: company.id, type: 'quotation', issueDate: '2026-08-01', customerName: 'Customer', lines: [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }] });
-  const revision = saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines: [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 120 }] });
+  const revision = saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-02', customerName: 'Customer', lines: [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 120 }] });
 
   assert.equal(original.number, 'QT-202608-001');
   assert.equal(revision.number, 'QT-202609-001');
@@ -97,7 +118,7 @@ test('rejects a revision when document data is unchanged', () => {
   const lines = [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }];
   const original = saveDocument(database, { companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines });
 
-  assert.throws(() => saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines }), /ไม่มีการเปลี่ยนแปลง/);
+  assert.throws(() => saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-02', customerName: 'Customer', lines }), /ไม่มีการเปลี่ยนแปลง/);
   assert.equal(database.db.prepare('SELECT COUNT(*) AS count FROM documents').get().count, 1);
   database.close();
 });
@@ -117,6 +138,20 @@ test('deletes a document and its line items together', () => {
   database.close();
 });
 
+test('deletes only the selected revision and keeps earlier revisions', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-delete-revision-')));
+  const company = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+  const lines = [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }];
+  const original = saveDocument(database, { companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines });
+  const revision = saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-02', customerName: 'Customer', lines: [{ ...lines[0], unitPrice: 120 }] });
+
+  assert.equal(database.deleteDocument(revision.id), true);
+  assert.equal(database.findDocument(revision.id), undefined);
+  assert.equal(database.findDocument(original.id).revision, 0);
+  assert.equal(database.db.prepare('SELECT COUNT(*) AS count FROM documents WHERE number = ?').get(original.number).count, 1);
+  database.close();
+});
+
 test('builds an escaped invoice HTML document with totals and revision', () => {
   const signaturePath = require('node:path').join(require('node:os').tmpdir(), `quotation-signature-${Date.now()}.png`);
   require('node:fs').writeFileSync(signaturePath, Buffer.from('signature-image'));
@@ -124,7 +159,7 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
     type: 'invoice', number: 'INV-2026-0001', revision: 2, issue_date: '2026-09-06',
     customer_name: '<Customer>', customer_email: 'customer@example.com', customer_company: 'Customer & Co', customer_address: 'Customer <Address>', customer_tax_id: '0105551234567',
     project_name: 'Office Renovation', subtotal: 1000, goods_total: 400, labor_total: 600,
-    discount: 100, vat: 0, withholding_tax: 15, payable: 885
+    discount_type: 'percent', discount_value: 10, discount: 100, vat: 0, withholding_tax: 15, payable: 885
   }, {
     name: 'CustomTech & Co', seller_name: 'Seller', tax_id: '0105551234567', address: 'Bangkok', tax_address: 'Bangkok Tax Address', signature_path: signaturePath, phone: '0632395328', email: 'customtechsolutions.co@gmail.com', bank_name: 'Kasikornbank', bank_account_name: 'Seller Co.', bank_account_number: '123-4-56789-0', bank_branch: 'Rayong'
   }, [{ category: 'goods', description: '<Steel>', quantity: 2, unit_price: 200, line_total: 400 }]);
@@ -138,14 +173,20 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   assert.match(html, /Address: Bangkok Tax Address/);
   assert.match(html, /Tel: 0632395328/);
   assert.match(html, /E-mail: customtechsolutions\.co@gmail\.com/);
+  assert.match(html, /เลขประจำตัวผู้เสียภาษี: 0105551234567 \(ไม่ได้จดทะเบียนภาษีมูลค่าเพิ่ม\)/);
+  assert.doesNotMatch(html, /class="non-vat-note"/);
   assert.match(html, /Contact: &lt;Customer&gt;/);
   assert.match(html, /E-mail: customer@example\.com/);
   assert.match(html, /Company: Customer &amp; Co/);
   assert.match(html, /Address: Customer &lt;Address&gt;/);
   assert.match(html, /Project:<\/strong>\s*Office Renovation/);
+  assert.doesNotMatch(html, /class="document-context-row"/);
+  assert.match(html, /class="document-context-panel"[\s\S]*Project:<\/strong>[\s\S]*Office Renovation[\s\S]*Station:<\/strong>[\s\S]*OP10[\s\S]*ลูกค้า:<\/strong>[\s\S]*&lt;Customer&gt;/);
   assert.match(html, /เลขประจำตัวผู้เสียภาษี: 0105551234567/);
   assert.match(html, /รวมเงินค่าสินค้า\/อุปกรณ์/);
   assert.match(html, /รวมเงินค่าบริการ/);
+  assert.match(html, /ส่วนลด 10%/);
+  assert.match(html, /-100\.00/);
   assert.match(html, /จำนวนเงินสุทธิ/);
   assert.match(html, /ผู้วางบิล/);
   assert.match(html, /ผู้รับวางบิล/);
@@ -162,6 +203,16 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   }, { name: 'Seller', seller_name: 'Owner', address: 'Bangkok' }, []);
   assert.doesNotMatch(withoutDiscount, /<td>ส่วนลด<\/td>/);
   require('node:fs').unlinkSync(signaturePath);
+});
+
+test('shows the default quotation validity when no validity is entered', () => {
+  const html = buildDocumentHtml({
+    type: 'quotation', number: 'QT-2026-0001', issue_date: '2026-09-10', validity_date: '',
+    customer_name: 'Customer', subtotal: 100, goods_total: 100, labor_total: 0,
+    discount: 0, withholding_tax: 0, payable: 100
+  }, { name: 'Seller', seller_name: 'Owner', address: 'Bangkok' }, []);
+
+  assert.match(html, /<strong>Validity:<\/strong> 30 days/);
 });
 
 test('builds a receipt footer with only the recipient signature and issue date', () => {

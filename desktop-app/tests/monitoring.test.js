@@ -28,3 +28,38 @@ test('groups documents by project id instead of project name', () => {
   assert.equal(result.total, 1);
   assert.equal(result.projects[0].documents.length, 2);
 });
+
+test('filters monitoring projects by a separate project name filter', () => {
+  const documents = [
+    { id: 'a', project_id: 'project-a', project_name: 'Alpha', customer_company: 'Acme', monitoring_status: 'completed' },
+    { id: 'b', project_id: 'project-b', project_name: 'Beta', customer_company: 'Acme', monitoring_status: 'completed' }
+  ];
+
+  const result = prepareMonitoringPage(documents, { projectName: 'alpha', page: 1, pageSize: 20 });
+
+  assert.equal(result.total, 1);
+  assert.equal(result.projects[0].projectName, 'Alpha');
+});
+
+test('searches customer contact names even when a company name is present', () => {
+  const documents = [
+    { id: 'a', project_id: 'project-a', project_name: 'Alpha', customer_company: 'Acme', customer_name: "K' Sutthiporn", monitoring_status: 'completed' }
+  ];
+
+  const result = prepareMonitoringPage(documents, { query: "k' sutthiporn", page: 1, pageSize: 20 });
+
+  assert.equal(result.total, 1);
+  assert.equal(result.projects[0].projectName, 'Alpha');
+});
+
+test('filters monitoring projects by customer name', () => {
+  const documents = [
+    { id: 'a', project_id: 'project-a', project_name: 'Alpha', customer_company: 'Acme', customer_name: "K' Sutthiporn", monitoring_status: 'completed' },
+    { id: 'b', project_id: 'project-b', project_name: 'Beta', customer_company: 'Acme', customer_name: "K' Chanasan", monitoring_status: 'completed' }
+  ];
+
+  const result = prepareMonitoringPage(documents, { customerName: "sutthiporn", page: 1, pageSize: 20 });
+
+  assert.equal(result.total, 1);
+  assert.equal(result.projects[0].projectName, 'Alpha');
+});

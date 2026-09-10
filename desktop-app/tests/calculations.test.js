@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { calculateTotals } = require('../src/core/calculations');
 
-test('calculates goods, labor, discount, and labor withholding', () => {
+test('applies discount to labor first before calculating labor withholding', () => {
   const result = calculateTotals([
     { category: 'goods', quantity: 2, unitPrice: 100 },
     { category: 'labor', quantity: 3, unitPrice: 200 }
@@ -13,10 +13,13 @@ test('calculates goods, labor, discount, and labor withholding', () => {
     goodsTotal: 200,
     laborTotal: 600,
     discount: 100,
+    goodsDiscount: 0,
+    laborDiscount: 100,
+    withholdingBase: 500,
     vat: 0,
-    withholdingTax: 15.75,
+    withholdingTax: 15,
     total: 700,
-    payable: 684.25
+    payable: 685
   });
 });
 

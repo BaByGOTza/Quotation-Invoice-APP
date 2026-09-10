@@ -166,6 +166,7 @@ class AppDatabase {
       ['validity_date', "TEXT NOT NULL DEFAULT ''"],
       ['issued_by', "TEXT NOT NULL DEFAULT ''"],
       ['project_name', "TEXT NOT NULL DEFAULT ''"],
+      ['operation_station', "TEXT NOT NULL DEFAULT ''"],
       ['payment_date', "TEXT NOT NULL DEFAULT ''"],
       ['payment_method', "TEXT NOT NULL DEFAULT ''"],
       ['payment_status', "TEXT NOT NULL DEFAULT ''"],
@@ -251,10 +252,19 @@ class AppDatabase {
     return aggregateWithholding(certificates, Number(filters.year) || new Date().getFullYear());
   }
   listCustomerCompanies() {
-    return this.db.prepare(`SELECT company FROM customers WHERE active = 1 AND TRIM(company) <> ''
-      UNION
-      SELECT customer_company AS company FROM documents WHERE TRIM(customer_company) <> ''
-      ORDER BY company`).all().map(row => row.company);
+    return this.db.prepare(`SELECT company FROM (
+      SELECT company, MAX(updated_at) AS last_used_at
+      FROM customers
+      WHERE active = 1 AND TRIM(company) <> ''
+      GROUP BY company
+      UNION ALL
+      SELECT customer_company AS company, MAX(updated_at) AS last_used_at
+      FROM documents
+      WHERE TRIM(customer_company) <> ''
+      GROUP BY customer_company
+    )
+    GROUP BY company
+    ORDER BY MAX(last_used_at) DESC, company COLLATE NOCASE`).all().map(row => row.company);
   }
   findCustomerCompany(company) {
     return this.db.prepare(`SELECT company, tax_id, address, name, email
@@ -385,12 +395,9 @@ class AppDatabase {
     const transaction = this.db.transaction(() => {
       const document = this.findDocument(id);
       if (!document) return false;
-      const revisions = this.db.prepare('SELECT id FROM documents WHERE company_id = ? AND type = ? AND number = ?').all(document.company_id, document.type, document.number);
-      const revisionIds = revisions.map(revision => revision.id);
-      const placeholders = revisionIds.map(() => '?').join(',');
-      this.db.prepare(`DELETE FROM document_lines WHERE document_id IN (${placeholders})`).run(...revisionIds);
-      this.db.prepare(`DELETE FROM document_links WHERE source_document_id IN (${placeholders}) OR target_document_id IN (${placeholders})`).run(...revisionIds, ...revisionIds);
-      return this.db.prepare(`DELETE FROM documents WHERE id IN (${placeholders})`).run(...revisionIds).changes > 0;
+      this.db.prepare('DELETE FROM document_lines WHERE document_id = ?').run(document.id);
+      this.db.prepare('DELETE FROM document_links WHERE source_document_id = ? OR target_document_id = ?').run(document.id, document.id);
+      return this.db.prepare('DELETE FROM documents WHERE id = ?').run(document.id).changes > 0;
     });
     return transaction();
   }

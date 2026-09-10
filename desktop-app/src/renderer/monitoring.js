@@ -31,11 +31,16 @@ function groupMonitoringDocuments(documents) {
 function prepareMonitoringPage(documents, filters = {}) {
   const groups = groupMonitoringDocuments(documents);
   const query = normalize(filters.query);
+  const projectName = normalize(filters.projectName);
+  const customerName = normalize(filters.customerName);
   const status = filters.status || 'all';
   const filtered = groups.filter(group => {
-    const matchesQuery = !query || [group.projectName, group.customerName, group.companyName, ...group.documents.map(document => document.number)].some(value => normalize(value).includes(query));
+    const searchableValues = [group.projectName, group.customerName, group.companyName, ...group.documents.flatMap(document => [document.project_name, document.customer_name, document.customer_company, document.company_name, document.number])];
+    const matchesQuery = !query || searchableValues.some(value => normalize(value).includes(query));
+    const matchesProject = !projectName || normalize(group.projectName).includes(projectName);
+    const matchesCustomer = !customerName || group.documents.some(document => normalize(document.customer_name).includes(customerName));
     const matchesStatus = status === 'all' || (status === 'pending' ? group.status !== 'completed' : group.status === status);
-    return matchesQuery && matchesStatus;
+    return matchesQuery && matchesProject && matchesCustomer && matchesStatus;
   });
   const sorted = filtered.sort((first, second) => {
     if (filters.sort === 'name_asc') return first.projectName.localeCompare(second.projectName, 'th');

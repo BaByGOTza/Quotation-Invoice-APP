@@ -17,8 +17,10 @@ function calculateTotals(lines, discountType, discountValue) {
     ? subtotal * ((Number(discountValue) || 0) / 100)
     : Number(discountValue) || 0;
   const discount = roundMoney(Math.min(Math.max(requestedDiscount, 0), subtotal));
-  const laborDiscount = subtotal === 0 ? 0 : discount * laborTotal / subtotal;
-  const withholdingTax = roundMoney(Math.max(laborTotal - laborDiscount, 0) * 0.03);
+  const laborDiscount = roundMoney(Math.min(discount, laborTotal));
+  const goodsDiscount = roundMoney(discount - laborDiscount);
+  const withholdingBase = roundMoney(Math.max(laborTotal - laborDiscount, 0));
+  const withholdingTax = roundMoney(withholdingBase * 0.03);
   const total = roundMoney(subtotal - discount);
 
   return {
@@ -26,6 +28,9 @@ function calculateTotals(lines, discountType, discountValue) {
     goodsTotal,
     laborTotal,
     discount,
+    goodsDiscount,
+    laborDiscount,
+    withholdingBase,
     vat: 0,
     withholdingTax,
     total,

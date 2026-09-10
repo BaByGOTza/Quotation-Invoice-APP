@@ -1,6 +1,12 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('quotationApp', {
+  getAuthStatus: () => ipcRenderer.invoke('auth:status'),
+  setupPassword: password => ipcRenderer.invoke('auth:setup', password),
+  unlockApp: password => ipcRenderer.invoke('auth:unlock', password),
+  changePassword: (currentPassword, nextPassword) => ipcRenderer.invoke('auth:changePassword', { currentPassword, nextPassword }),
+  requestPasswordRecovery: () => ipcRenderer.invoke('auth:requestRecovery'),
+  resetPasswordWithRecoveryCode: (code, nextPassword) => ipcRenderer.invoke('auth:resetWithRecoveryCode', { code, nextPassword }),
   listCompanies: () => ipcRenderer.invoke('companies:list'),
   chooseLogo: () => ipcRenderer.invoke('companies:chooseLogo'),
   chooseSignature: () => ipcRenderer.invoke('companies:chooseSignature'),
