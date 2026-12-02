@@ -28,11 +28,21 @@ function buildOutlookEmail({ recipient, subject, body, attachments }) {
   };
 }
 
-function buildGmailMessage({ sender, recipient, subject, body, attachments, logoPath, exists = fs.existsSync }) {
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function parseCcRecipients(value) {
+  const addresses = String(value || '').split(/[,;\s]+/).map(item => item.trim()).filter(Boolean);
+  const invalid = addresses.find(address => !EMAIL_PATTERN.test(address));
+  if (invalid) throw new Error(`อีเมล CC ไม่ถูกต้อง: ${invalid}`);
+  return [...new Set(addresses)];
+}
+
+function buildGmailMessage({ sender, recipient, cc, subject, body, attachments, logoPath, exists = fs.existsSync }) {
   const normalizedSender = String(sender || '').trim();
   if (!normalizedSender) throw new Error('กรุณาตั้งค่า Gmail ผู้ส่ง');
   const normalizedRecipient = String(recipient || '').trim();
   if (!normalizedRecipient) throw new Error('กรุณาระบุอีเมลผู้รับ');
+  const ccRecipients = parseCcRecipients(cc);
   const normalizedAttachments = resolveEmailAttachments(attachments, exists).map(filePath => ({ filename: require('node:path').basename(filePath), path: filePath }));
   const message = {
     from: normalizedSender,
@@ -43,6 +53,7 @@ function buildGmailMessage({ sender, recipient, subject, body, attachments, logo
     text: String(body || ''),
     attachments: normalizedAttachments
   };
+  if (ccRecipients.length) message.cc = ccRecipients.join(', ');
   const normalizedLogoPath = String(logoPath || '').trim();
   if (normalizedLogoPath && exists(normalizedLogoPath)) {
     message.html = escapeHtml(body).replace(/\r?\n/g, '<br>');
@@ -75,4 +86,4 @@ function sendMailWithTimeout(sendMail, timeoutMs = 45000) {
   ]);
 }
 
-module.exports = { buildOutlookEmail, buildGmailMessage, resolveEmailAttachments, summarizeGmailSendResult, sendMailWithTimeout };
+module.exports = { buildOutlookEmail, buildGmailMessage, parseCcRecipients, resolveEmailAttachments, summarizeGmailSendResult, sendMailWithTimeout };

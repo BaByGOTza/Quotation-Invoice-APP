@@ -41,6 +41,26 @@ test('rejects missing or duplicate attachment files', () => {
   ], () => false), /ไม่พบไฟล์/);
 });
 
+test('adds normalized CC recipients to a Gmail message and rejects invalid ones', () => {
+  const message = buildGmailMessage({
+    sender: 'sender@gmail.com',
+    recipient: 'customer@example.com',
+    cc: 'a@example.com, b@example.com;a@example.com',
+    attachments: [],
+    exists: () => true
+  });
+  assert.equal(message.cc, 'a@example.com, b@example.com');
+
+  assert.equal(buildGmailMessage({ sender: 'sender@gmail.com', recipient: 'customer@example.com', cc: '', attachments: [] }).cc, undefined);
+
+  assert.throws(() => buildGmailMessage({
+    sender: 'sender@gmail.com',
+    recipient: 'customer@example.com',
+    cc: 'not-an-email',
+    attachments: []
+  }), /อีเมล CC ไม่ถูกต้อง/);
+});
+
 test('rejects a Gmail message without a recipient', () => {
   assert.throws(() => buildGmailMessage({
     sender: 'sender@gmail.com',

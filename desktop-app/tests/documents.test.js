@@ -118,7 +118,7 @@ test('rejects a revision when document data is unchanged', () => {
   const lines = [{ category: 'goods', description: 'Item', quantity: 1, unitPrice: 100 }];
   const original = saveDocument(database, { companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', lines });
 
-  assert.throws(() => saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-02', customerName: 'Customer', lines }), /ไม่มีการเปลี่ยนแปลง/);
+  assert.throws(() => saveDocument(database, { id: original.id, companyId: company.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'Customer', issuedBy: 'Owner', validityDate: '30 days', lines }), /ไม่มีการเปลี่ยนแปลง/);
   assert.equal(database.db.prepare('SELECT COUNT(*) AS count FROM documents').get().count, 1);
   database.close();
 });
@@ -158,7 +158,7 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   const html = buildDocumentHtml({
     type: 'invoice', number: 'INV-2026-0001', revision: 2, issue_date: '2026-09-06',
     customer_name: '<Customer>', customer_email: 'customer@example.com', customer_company: 'Customer & Co', customer_address: 'Customer <Address>', customer_tax_id: '0105551234567',
-    project_name: 'Office Renovation', subtotal: 1000, goods_total: 400, labor_total: 600,
+    project_name: 'Office Renovation', operation_station: 'OP10', subtotal: 1000, goods_total: 400, labor_total: 600,
     discount_type: 'percent', discount_value: 10, discount: 100, vat: 0, withholding_tax: 15, payable: 885
   }, {
     name: 'CustomTech & Co', seller_name: 'Seller', tax_id: '0105551234567', address: 'Bangkok', tax_address: 'Bangkok Tax Address', signature_path: signaturePath, phone: '0632395328', email: 'customtechsolutions.co@gmail.com', bank_name: 'Kasikornbank', bank_account_name: 'Seller Co.', bank_account_number: '123-4-56789-0', bank_branch: 'Rayong'
@@ -185,7 +185,7 @@ test('builds an escaped invoice HTML document with totals and revision', () => {
   assert.match(html, /เลขประจำตัวผู้เสียภาษี: 0105551234567/);
   assert.match(html, /รวมเงินค่าสินค้า\/อุปกรณ์/);
   assert.match(html, /รวมเงินค่าบริการ/);
-  assert.match(html, /ส่วนลด 10%/);
+  assert.match(html, /ส่วนลดค่าแรง \(10\.00%\)/);
   assert.match(html, /-100\.00/);
   assert.match(html, /จำนวนเงินสุทธิ/);
   assert.match(html, /ผู้วางบิล/);
@@ -321,6 +321,20 @@ test('lists customer companies saved before their first document', () => {
   database.close();
 });
 
+test('lists unique customer emails for the same customer company', () => {
+  const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-customer-emails-')));
+  const seller = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
+
+  database.upsertCustomer(seller.id, { name: 'Contact One', company: 'Customer Co', email: 'one@example.com' });
+  database.upsertCustomer(seller.id, { name: 'Contact Two', company: 'customer co ', email: 'one@example.com' });
+  database.upsertCustomer(seller.id, { name: 'Contact Three', company: 'Customer Co', email: 'three@example.com' });
+  database.upsertCustomer(seller.id, { name: 'Other', company: 'Other Co', email: 'other@example.com' });
+
+  assert.deepEqual(database.listCustomerEmails('CUSTOMER CO').sort(), ['one@example.com', 'three@example.com']);
+  assert.deepEqual(database.listCustomerEmails(''), []);
+  database.close();
+});
+
 test('updates an existing customer from the customer modal', () => {
   const database = new AppDatabase(require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'quotation-customer-update-')));
   const seller = database.upsertCompany({ name: 'Seller', sellerName: 'Owner' });
@@ -384,7 +398,7 @@ test('filters document history by customer company', () => {
   saveDocument(database, { companyId: seller.id, type: 'quotation', issueDate: '2026-09-01', customerName: 'One Contact', customerCompany: 'Customer One', lines });
   saveDocument(database, { companyId: seller.id, type: 'invoice', issueDate: '2026-09-02', customerName: 'Two Contact', customerCompany: 'Customer Two', lines });
 
-  assert.deepEqual(database.listCustomerCompanies(), ['Customer One', 'Customer Two']);
+  assert.deepEqual(database.listCustomerCompanies().sort(), ['Customer One', 'Customer Two']);
   assert.deepEqual(database.listDocuments({ customerCompany: 'Customer Two' }).map(document => document.customer_name), ['Two Contact']);
   database.close();
 });
@@ -404,6 +418,7 @@ test('stores multiple quotations under one project and carries the project to in
     customerName: 'Customer', customerCompany: 'Customer Co.', lines: [{ ...lines[0], unitPrice: 120 }]
   });
   const invoice = createDocumentFromSource(database, secondQuotation.id, 'invoice');
+  [firstQuotation, secondQuotation, invoice].forEach(document => database.db.prepare('UPDATE documents SET pdf_path = ? WHERE id = ?').run('quotation.pdf', document.id));
 
   assert.notEqual(firstQuotation.number, secondQuotation.number);
   assert.equal(firstQuotation.project_id, project.id);

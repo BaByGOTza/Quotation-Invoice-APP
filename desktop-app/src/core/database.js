@@ -4,6 +4,12 @@ const crypto = require('node:crypto');
 const Database = require('better-sqlite3');
 const { aggregateProjectFinancials, aggregateWithholding } = require('./reports');
 
+function normalizePurchaseUrl(value) {
+  const url = String(value || '').trim();
+  if (!/^https?:\/\//i.test(url)) return '';
+  try { return new URL(url).toString(); } catch { return ''; }
+}
+
 class AppDatabase {
   constructor(dataDirectory) {
     fs.mkdirSync(dataDirectory, { recursive: true });
@@ -136,7 +142,25 @@ class AppDatabase {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS standard_prices (
+        id TEXT PRIMARY KEY,
+        item_number TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        part_number TEXT NOT NULL DEFAULT '',
+        brand TEXT NOT NULL DEFAULT '',
+        cost_price REAL,
+        sell_price REAL NOT NULL,
+        quotation_label TEXT NOT NULL DEFAULT '',
+        location_pay TEXT NOT NULL DEFAULT '',
+        purchase_url TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(name, part_number, brand)
+      );
     `);
+    const standardPriceColumns = this.db.prepare('PRAGMA table_info(standard_prices)').all();
+    if (!standardPriceColumns.some(column => column.name === 'purchase_url')) this.db.exec("ALTER TABLE standard_prices ADD COLUMN purchase_url TEXT NOT NULL DEFAULT ''");
     const companyColumns = this.db.prepare('PRAGMA table_info(companies)').all();
     for (const column of [
       ['customer_address', "TEXT NOT NULL DEFAULT ''"],
@@ -242,6 +266,46 @@ class AppDatabase {
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     return this.db.prepare(`SELECT * FROM expenses ${where} ORDER BY expense_date DESC, updated_at DESC`).all(parameters);
   }
+  countStandardPrices() { return this.db.prepare('SELECT COUNT(*) AS count FROM standard_prices').get().count; }
+  importStandardPrices(rows = []) {
+    const now = new Date().toISOString();
+    const save = this.db.prepare(`INSERT INTO standard_prices (id,item_number,category,name,part_number,brand,cost_price,sell_price,quotation_label,location_pay,purchase_url,created_at,updated_at)
+      VALUES (@id,@item_number,@category,@name,@part_number,@brand,@cost_price,@sell_price,@quotation_label,@location_pay,@purchase_url,@created_at,@updated_at)
+      ON CONFLICT(name,part_number,brand) DO UPDATE SET item_number=excluded.item_number,category=excluded.category,cost_price=excluded.cost_price,sell_price=excluded.sell_price,quotation_label=excluded.quotation_label,location_pay=excluded.location_pay,purchase_url=excluded.purchase_url,updated_at=excluded.updated_at`);
+    const transaction = this.db.transaction(() => rows.map(row => save.run({
+      id: row.id || crypto.randomUUID(), item_number: String(row.itemNumber ?? ''), category: row.category || '', name: row.name, part_number: row.partNumber || '', brand: row.brand || '', cost_price: row.costPrice ?? null, sell_price: row.sellPrice, quotation_label: row.quotationLabel || '', location_pay: row.locationPay || '', purchase_url: row.purchaseUrl || '', created_at: now, updated_at: now
+    }).changes));
+    transaction();
+    return this.listStandardPrices();
+  }
+  saveStandardPrice(input = {}) {
+    const category = String(input.category || '').trim();
+    const name = String(input.name || '').trim();
+    const locationPay = String(input.locationPay || '').trim();
+    const purchaseUrl = normalizePurchaseUrl(input.purchaseUrl) || normalizePurchaseUrl(locationPay);
+    const costPrice = Number(input.costPrice);
+    if (!category || !name || !Number.isFinite(costPrice) || costPrice < 0) throw new Error('กรุณากรอกหมวดหมู่ ชื่อรายการ และต้นทุนที่ถูกต้อง');
+    const now = new Date().toISOString();
+    const id = input.id || crypto.randomUUID();
+    const sellPrice = Math.round(costPrice * 1.4 * 100) / 100;
+    this.db.prepare(`INSERT INTO standard_prices (id,item_number,category,name,part_number,brand,cost_price,sell_price,quotation_label,location_pay,purchase_url,created_at,updated_at)
+      VALUES (@id,@itemNumber,@category,@name,@partNumber,@brand,@costPrice,@sellPrice,@quotationLabel,@locationPay,@purchaseUrl,@createdAt,@updatedAt)
+      ON CONFLICT(id) DO UPDATE SET category=excluded.category,name=excluded.name,part_number=excluded.part_number,brand=excluded.brand,cost_price=excluded.cost_price,sell_price=excluded.sell_price,quotation_label=excluded.quotation_label,location_pay=excluded.location_pay,purchase_url=excluded.purchase_url,updated_at=excluded.updated_at`).run({
+      id, itemNumber: String(input.itemNumber || ''), category, name, partNumber: String(input.partNumber || '').trim(), brand: String(input.brand || '').trim(), costPrice, sellPrice, quotationLabel: String(input.quotationLabel || '').trim(), locationPay, purchaseUrl, createdAt: now, updatedAt: now
+    });
+    return this.db.prepare('SELECT * FROM standard_prices WHERE id = ?').get(id);
+  }
+  deleteStandardPrice(id) {
+    if (!String(id || '').trim()) throw new Error('ไม่พบรายการ Standard price ที่ต้องการลบ');
+    return this.db.prepare('DELETE FROM standard_prices WHERE id = ?').run(id).changes > 0;
+  }
+  listStandardPrices(filters = {}) {
+    const conditions = []; const parameters = {};
+    if (filters.category) { conditions.push('category = @category'); parameters.category = filters.category; }
+    if (filters.search) { conditions.push(`(LOWER(name) LIKE @search OR LOWER(part_number) LIKE @search OR LOWER(brand) LIKE @search OR LOWER(category) LIKE @search)`); parameters.search = `%${String(filters.search).trim().toLocaleLowerCase()}%`; }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    return this.db.prepare(`SELECT * FROM standard_prices ${where} ORDER BY category COLLATE NOCASE, name COLLATE NOCASE, part_number COLLATE NOCASE`).all(parameters);
+  }
   getProjectFinancialReport(filters = {}) {
     const projects = this.listProjects(filters.companyId, { status: 'active' });
     const receipts = this.listDocuments({ companyId: filters.companyId, type: 'receipt' });
@@ -265,6 +329,21 @@ class AppDatabase {
     )
     GROUP BY company
     ORDER BY MAX(last_used_at) DESC, company COLLATE NOCASE`).all().map(row => row.company);
+  }
+  listCustomerEmails(company) {
+    const name = String(company || '').trim();
+    if (!name) return [];
+    return this.db.prepare(`SELECT email FROM (
+      SELECT TRIM(email) AS email, updated_at AS last_used_at
+      FROM customers
+      WHERE active = 1 AND TRIM(email) <> '' AND LOWER(TRIM(company)) = LOWER(@company)
+      UNION ALL
+      SELECT TRIM(customer_email) AS email, updated_at AS last_used_at
+      FROM documents
+      WHERE TRIM(customer_email) <> '' AND LOWER(TRIM(customer_company)) = LOWER(@company)
+    )
+    GROUP BY LOWER(email)
+    ORDER BY MAX(last_used_at) DESC`).all({ company: name }).map(row => row.email);
   }
   findCustomerCompany(company) {
     return this.db.prepare(`SELECT company, tax_id, address, name, email

@@ -16,6 +16,12 @@ function showAuthError(message) {
 
 async function authenticate() {
   const status = await window.quotationApp.getAuthStatus();
+  if (status.devMode) {
+    authScreen.hidden = true;
+    appShell.hidden = false;
+    document.dispatchEvent(new Event('app-authenticated'));
+    return;
+  }
   const isSetup = !status.configured;
   authIntro.textContent = isSetup ? 'ตั้งรหัสผ่านเพื่อป้องกันข้อมูลในแอป' : 'กรอกรหัสผ่านเพื่อเข้าใช้งานแอป';
   authConfirmLabel.hidden = !isSetup;

@@ -9,6 +9,7 @@ const { renderDocumentPdf } = require('./core/pdf');
 const { buildGmailMessage, summarizeGmailSendResult, sendMailWithTimeout } = require('./core/email');
 const { BackupManager } = require('./core/backup');
 const { PasswordManager } = require('./core/auth');
+const { readStandardPriceWorkbook } = require('./core/standard-prices');
 
 let database;
 let backupManager;
@@ -101,6 +102,20 @@ function getDriveRoot() {
   return process.env.QUOTATION_DRIVE_ROOT || 'G:\\My Drive\\Quotation-Invoice-System';
 }
 
+function seedStandardPrices() {
+  if (database.countStandardPrices() > 0) return;
+  const bundledPath = path.join(__dirname, '..', 'assets', 'STD Prices.xlsx');
+  const workspacePath = path.join(__dirname, '..', '..', 'STD Prices.xlsx');
+  const workbookPath = fs.existsSync(bundledPath) ? bundledPath : workspacePath;
+  if (!fs.existsSync(workbookPath)) return;
+  try {
+    const rows = readStandardPriceWorkbook(workbookPath);
+    if (rows.length) database.importStandardPrices(rows);
+  } catch (error) {
+    console.error('Unable to seed standard prices:', error.message);
+  }
+}
+
 function copyDatabaseFiles(sourcePath, destinationPath) {
   database.db.pragma('wal_checkpoint(TRUNCATE)');
   fs.copyFileSync(sourcePath, destinationPath);
@@ -127,6 +142,12 @@ function createWindow() {
     height: 800,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
   });
+  if (!app.isPackaged) {
+    window.webContents.on('before-input-event', (event, input) => {
+      const isReloadShortcut = input.type === 'keyDown' && (input.key === 'F5' || (input.key.toLowerCase() === 'r' && input.control));
+      if (isReloadShortcut) { event.preventDefault(); window.reload(); }
+    });
+  }
   window.maximize();
   window.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
@@ -139,7 +160,7 @@ app.whenReady().then(() => {
     filePath: path.join(userDataDirectory, 'app-password.json'),
     safeStorage
   });
-  ipcMain.handle('auth:status', () => ({ configured: passwordManager.isConfigured() }));
+  ipcMain.handle('auth:status', () => ({ configured: passwordManager.isConfigured(), devMode: !app.isPackaged }));
   ipcMain.handle('auth:setup', (_event, password) => {
     if (passwordManager.isConfigured()) throw new Error('ตั้งรหัสผ่านแล้ว กรุณาเข้าสู่ระบบ');
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ยังไม่พร้อมเข้ารหัสข้อมูล');
@@ -165,6 +186,8 @@ app.whenReady().then(() => {
     return { reset: true };
   });
   database = new AppDatabase(getDatabaseDirectory(userDataDirectory));
+  seedStandardPrices();
+  database.db.prepare('UPDATE standard_prices SET sell_price = cost_price * 1.4 WHERE cost_price IS NOT NULL').run();
   backupManager = new BackupManager(userDataDirectory, getDriveRoot());
   backupManager.retryPending();
   const defaultLogo = copyDefaultLogo();
@@ -219,9 +242,14 @@ app.whenReady().then(() => {
   ipcMain.handle('projects:documents', (_event, { id, context } = {}) => database.listProjectDocuments(id, context || {}));
   ipcMain.handle('expenses:save', (_event, expense) => database.createExpense(expense));
   ipcMain.handle('expenses:list', (_event, filters) => database.listExpenses(filters || {}));
+  ipcMain.handle('standard-prices:list', (_event, filters) => database.listStandardPrices(filters || {}));
+  ipcMain.handle('standard-prices:save', (_event, input) => database.saveStandardPrice(input || {}));
+  ipcMain.handle('standard-prices:delete', (_event, id) => database.deleteStandardPrice(id));
+  ipcMain.handle('standard-prices:open', (_event, url) => { if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('ลิงก์ไม่ถูกต้อง'); return shell.openExternal(String(url)); });
   ipcMain.handle('reports:projectFinancial', (_event, filters) => database.getProjectFinancialReport(filters || {}));
   ipcMain.handle('reports:withholding', (_event, filters) => database.getWithholdingReport(filters || {}));
   ipcMain.handle('customers:list', (_event, companyId) => database.listCustomers(companyId));
+  ipcMain.handle('customers:listEmails', (_event, company) => database.listCustomerEmails(company));
   ipcMain.handle('customers:delete', (_event, id) => database.deactivateCustomer(id));
   ipcMain.handle('customer-companies:details', (_event, company) => database.findCustomerCompany(company));
   ipcMain.handle('customers:save', (_event, { companyId, customer }) => database.upsertCustomer(companyId, customer));
@@ -263,14 +291,14 @@ app.whenReady().then(() => {
   ipcMain.handle('documents:openAttachment', (_event, attachmentPath) => shell.openPath(attachmentPath));
   ipcMain.handle('email:getGmailSettings', () => readGmailConfig());
   ipcMain.handle('email:saveGmailSettings', (_event, settings) => saveGmailConfig(settings));
-  ipcMain.handle('email:sendGmail', async (_event, { documentIds, recipient, subject, body } = {}) => {
+  ipcMain.handle('email:sendGmail', async (_event, { documentIds, recipient, cc, subject, body } = {}) => {
     try {
       const credentials = getStoredGmailCredentials();
       const documents = [...new Set(documentIds || [])].map(id => database.findDocument(id)).filter(Boolean);
       const attachments = documents.filter(document => document.pdf_path).map(document => ({ path: document.pdf_path, name: path.basename(document.pdf_path) }));
       const company = documents[0] ? database.findCompany(documents[0].company_id) : null;
       const logoPath = company?.logo_path && fs.existsSync(company.logo_path) ? company.logo_path : copyDefaultLogo();
-      const message = buildGmailMessage({ sender: credentials.sender, recipient, subject, body, attachments, logoPath });
+      const message = buildGmailMessage({ sender: credentials.sender, recipient, cc, subject, body, attachments, logoPath });
       const transport = nodemailer.createTransport({
         service: 'gmail',
         auth: { user: credentials.sender, pass: credentials.appPassword },
@@ -289,7 +317,7 @@ app.whenReady().then(() => {
         throw new Error('Gmail ปฏิเสธการเข้าสู่ระบบ กรุณาตรวจว่า Gmail ตรงกับบัญชีผู้ส่ง และใช้ Google App Password 16 ตัวแทนรหัสผ่านปกติ');
       }
       if (/ไม่ยืนยันผู้รับ/.test(String(error.message || ''))) throw error;
-      if (/กรุณาระบุอีเมลผู้รับ|ไม่พบไฟล์แนบ|พบไฟล์แนบซ้ำ|กรุณาตั้งค่า Gmail ผู้ส่ง/.test(String(error.message || ''))) throw error;
+      if (/กรุณาระบุอีเมลผู้รับ|อีเมล CC ไม่ถูกต้อง|ไม่พบไฟล์แนบ|พบไฟล์แนบซ้ำ|กรุณาตั้งค่า Gmail ผู้ส่ง/.test(String(error.message || ''))) throw error;
       if (/หมดเวลาเชื่อมต่อ Gmail/.test(String(error.message || ''))) throw error;
       throw new Error('ส่งอีเมลผ่าน Gmail ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตและการตั้งค่า Gmail');
     }

@@ -1,6 +1,6 @@
 {
   "name": "quotation-invoice-desktop",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "description": "Offline quotation, invoice, and receipt desktop application",
   "main": "src/main.js",
   "scripts": {
@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1",
-    "nodemailer": "^10.0.1"
+    "nodemailer": "^10.0.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "electron": "^36.3.1",
